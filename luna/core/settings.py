@@ -94,6 +94,15 @@ _f("model.price_out", "float", 0.0, "Цена главной модели за �
 
 # Агент и Предохранитель (веха 1)
 _f("agent.max_steps", "int", 30, "Максимум шагов модели в одном ходе")
+# Пульт с телефона: всё только для человека — агент не откроет себя наружу.
+_f("remote.port", "int", 28895, "Порт пульта с телефона (/pair); занят — возьмётся любой свободный",
+   human_only=True)
+_f("remote.tunnel", "choice", "auto",
+   "Туннель пульта наружу: auto — opentunnel, иначе cloudflared; none — только /pair lan",
+   ("auto", "opentunnel", "cloudflared", "none"), human_only=True)
+_f("remote.auto_install", "bool", False,
+   "Ставить туннель без вопроса, если его нет (иначе /pair спросит: повтор — согласие)",
+   human_only=True)
 _f("agent.stall_nudges", "int", 2, "Сколько раз за ход подтолкнуть модель, если она пообещала действие, написала вызов тула текстом или ответила пустотой; 0 — не подталкивать")
 _f("agent.mode", "choice", "normal", "Режим Предохранителя по умолчанию",
    ("normal", "plan", "review", "auto", "yolo"), human_only=True)

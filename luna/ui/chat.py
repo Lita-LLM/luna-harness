@@ -85,6 +85,8 @@ COMMANDS = [
     ("help", "выбиралка всех команд с поиском"),
     ("mode", "режим: /mode [normal|plan|review|auto|yolo], без аргумента — по кругу"),
     ("pult", "пульт ИИ: провайдеры, скан сети, ключи, модели и роли"),
+    ("pair", "пульт с телефона: QR и одноразовая ссылка через туннель; /pair lan — по локальной сети"),
+    ("remote", "пульт с телефона: состояние и устройства; /remote revoke <N|all>, off, install <туннель>"),
     ("newmoon", "Новолуние: тёмный режим без следов, каждая модель — с твоего подтверждения"),
     ("keep", "Новолуние: сохранить сессию в файл под паролем; /keep open <файл> — открыть"),
     ("update", "обновить Луну с GitHub и применить на лету, сессия не теряется; /update check — только проверить"),
@@ -556,7 +558,11 @@ class ChatApp:
     @journal.setter
     def journal(self, value) -> None:
         # агенту журнал нужен для своих записей (откат, сжатие)
+        changed = value is not getattr(self, "_journal", None)
         self._journal = value
+        remote = getattr(self, "remote", None)
+        if changed and remote is not None and remote.active:
+            remote.hub.reset()  # другая сессия — телефон начнёт ленту заново
         setter = getattr(getattr(self, "source", None), "set_journal", None)
         if callable(setter):
             setter(value)
@@ -576,6 +582,8 @@ class ChatApp:
         self.picker: Picker | None = None
         self._picker_kind = ""
         self._pult = None  # пульт ИИ (ui/pult.py) — создаётся первым /pult
+        self.remote = None  # пульт с телефона (luna/remote) — создаётся первым /pair
+        self._tunnel_ask_until = 0.0  # повтор /pair до этого момента — согласие на установку
         self._profiles = None  # профили моделей (ui/profiles_ui.py) — первым /profile
         from .updater import Updater
 
@@ -772,6 +780,11 @@ class ChatApp:
             except Exception as exc:  # noqa: BLE001 — одно кривое событие не роняет чат
                 self.stumble("Событие " + str((ev or {}).get("type") if isinstance(ev, dict)
                                               else type(ev).__name__), exc)
+        if self.remote is not None:
+            try:
+                self._remote_tick(events)
+            except Exception as exc:  # noqa: BLE001 — пульт не роняет чат
+                self.stumble("Пульт с телефона", exc)
         return events
 
     def stumble(self, where: str, exc: BaseException) -> None:
@@ -793,6 +806,8 @@ class ChatApp:
         ничего не дописывается. Висячие подтверждения и вопросы прошлой
         сессии помечаются «прервано» — отвечать на них некому.
         """
+        if self.remote is not None and self.remote.active:
+            self.remote.hub.reset(records)
         self._restoring = True
         # Старые журналы: /redo не оставлял события для ленты — берём запись.
         old_redo = not any(r.get("kind") == "event" and (r.get("data") or {}).get("type")
@@ -907,6 +922,8 @@ class ChatApp:
             self.journal.append_command(cmd)
         elif not self._restoring:
             self.tape.append({"kind": "command", "data": dict(cmd)})
+        if self.remote is not None and self.remote.active:
+            self.remote.publish("command", dict(cmd))
         self.sent_commands.append(dict(cmd))
         handler = getattr(self.source, "handle_command", None)
         if callable(handler):
@@ -1348,6 +1365,189 @@ class ChatApp:
             else:
                 self._add(Entry("notice", text="Главная модель не подтверждена — "
                                                "сообщение не отправлено (оно в истории, ↑)."))
+
+    # --- пульт с телефона (luna/remote) -------------------------------------------
+
+    # Слэш-команды, которые можно с телефона: их итог виден событиями агента.
+    _REMOTE_SLASH = ("undo", "redo", "compact", "btw")
+    _REMOTE_MODES = ("normal", "plan", "review", "auto")  # yolo — только с клавиатуры
+
+    def _remote_obj(self):
+        if self.remote is None:
+            from ..remote.control import RemoteControl
+
+            self.remote = RemoteControl(self.settings, self._data_dir().root)
+        return self.remote
+
+    def pair_command(self, arg: str = "") -> None:
+        """/pair [lan|install]: поднять пульт и показать QR одноразовой ссылки."""
+        from ..core import newmoon as _nm
+
+        if _nm.active():
+            self._add(Entry("notice", text="Новолуние: пульт с телефона выключен — "
+                                           "это дверь наружу и следы на диске."))
+            return
+        arg = arg.strip().lower()
+        remote = self._remote_obj()
+        first = not remote.active
+        try:
+            said = remote.pair(lan=arg == "lan")
+        except OSError as exc:
+            self._add(Entry("error", text="Пульт не поднялся: " + str(exc)))
+            return
+        if first:
+            remote.hub.reset(self.tape if self.journal is None else self._journal_records())
+        for kind, payload in said:
+            if kind == "missing":
+                self._tunnel_missing(payload, force=arg == "install")
+            else:
+                self._remote_note(kind, payload)
+        self._remote_tick([])
+
+    def _journal_records(self) -> list:
+        try:
+            from ..core.sessions import load_records
+
+            return load_records(self.journal.path)
+        except Exception:  # noqa: BLE001 — без прошлого телефон увидит только новое
+            return []
+
+    def _tunnel_missing(self, name: str, force: bool = False) -> None:
+        from ..remote import tunnel as _tunnel
+
+        now = self._clock()
+        agreed = force or now < self._tunnel_ask_until or bool(
+            self.settings.get("remote.auto_install"))
+        if agreed:
+            self._tunnel_ask_until = 0.0
+            self._add(Entry("notice", text="Ставлю " + name + ": " + _tunnel.install_plan(name)))
+            self.remote.install(name)
+            return
+        self._tunnel_ask_until = now + 60
+        self._add(Entry("notice", text=(
+            "Туннеля наружу нет. Поставить " + name + "? " + _tunnel.install_plan(name)
+            + ". " + _tunnel.NOTES[name] + ". Повтори /pair в течение минуты — поставлю. "
+            "Другой туннель: /remote install opentunnel|cloudflared; без туннеля: /pair lan.")))
+
+    def remote_command(self, arg: str = "") -> None:
+        """/remote [revoke N|all | off | install <туннель>]."""
+        parts = arg.split()
+        sub = parts[0].lower() if parts else ""
+        if sub == "install":
+            from ..remote import tunnel as _tunnel
+
+            name = parts[1].lower() if len(parts) > 1 else ""
+            if name not in _tunnel.TOOLS:
+                self._add(Entry("notice", text="/remote install opentunnel или cloudflared"))
+                return
+            from ..core import newmoon as _nm
+
+            if _nm.active():
+                self._add(Entry("notice", text="Новолуние: пульт выключен."))
+                return
+            remote = self._remote_obj()
+            if not remote.active:
+                remote.server.start()
+                remote.hub.reset(self.tape if self.journal is None else self._journal_records())
+            self._add(Entry("notice", text="Ставлю " + name + ": " + _tunnel.install_plan(name)))
+            remote.install(name)
+            return
+        remote = self.remote
+        if sub == "off":
+            if remote is not None:
+                remote.stop()
+            self._add(Entry("notice", text="Пульт выключен. Устройства помнятся — /pair "
+                                           "включит снова, /remote revoke all — забыть все."))
+            return
+        if sub == "revoke":
+            which = parts[1].lower() if len(parts) > 1 else ""
+            if not which:
+                self._add(Entry("notice", text="/remote revoke <номер|id|all>"))
+                return
+            gone = self._remote_obj().devices.revoke(which)
+            self._add(Entry("notice", text="Отозвано устройств: " + str(gone)))
+            return
+        lines = (remote or self._remote_obj()).status()
+        self._add(Entry("notice", text="\n".join(lines)))
+
+    def _remote_note(self, kind: str, payload) -> None:
+        if kind == "qr":
+            self._show_qr(str(payload))
+        elif kind == "error":
+            self._add(Entry("error", text=str(payload)))
+        else:
+            self._add(Entry("notice", text=str(payload)))
+
+    def _show_qr(self, base: str) -> None:
+        from ..remote import qr
+
+        link = self.remote.link(base)
+        light = str(self.settings.get("ui.theme") or "") == "light"
+        try:
+            lines = qr.render(qr.encode(link), light_on_dark=not light)
+        except ValueError:
+            lines = []
+        self._add(Entry("qr", text=link, items=lines,
+                        summary="Ссылка одноразовая и живёт 5 минут. Устройства — /remote."))
+        self.scroll = 0
+
+    def _remote_tick(self, events: list) -> None:
+        remote = self.remote
+        if not remote.active:
+            for kind, payload in remote.drain():
+                if kind != "action":
+                    self._remote_note(kind, payload)
+            return
+        for ev in events:
+            if isinstance(ev, dict):
+                remote.publish("event", ev)
+        for kind, payload in remote.drain():
+            if kind == "action":
+                self._remote_action(payload)
+            else:
+                self._remote_note(kind, payload)
+        from ..core import newmoon as _nm
+
+        remote.hub.set_state(busy=bool(self.busy), model=str(self.model), mode=str(self.mode),
+                             title=str(self.session_title or ""), newmoon=_nm.active())
+
+    def _remote_action(self, act: dict) -> None:
+        kind = act.get("type")
+        if kind == "say":
+            text = str(act.get("text") or "")
+            if not text.strip():
+                return
+            if text.startswith("!"):
+                self._remote_refuse("С телефона !-команды мимо модели нельзя — попроси Луну словами.")
+                return
+            if text.startswith("/") and not text.startswith("//"):
+                name = text[1:].split(maxsplit=1)[0].lower() if text[1:].strip() else ""
+                if name not in self._REMOTE_SLASH:
+                    self._remote_refuse("С телефона из команд можно: " + ", ".join(
+                        "/" + n for n in self._REMOTE_SLASH) + ".")
+                    return
+            self.submit_text(text)
+        elif kind == "guard":
+            entry = self.pending_guard
+            decision = str(act.get("decision") or "")
+            if (entry is not None and entry.entry_id == str(act.get("id"))
+                    and decision in ("yes", "no", "always", "stop")):
+                self.guard_answer(decision)
+        elif kind == "answer":
+            entry = self.pending_ask
+            if entry is not None and entry.entry_id == str(act.get("id")):
+                self.ask_answer(str(act.get("text") or ""))
+        elif kind == "interrupt":
+            if self.busy:
+                self.send_command({"type": "interrupt"})
+        elif kind == "mode":
+            mode = str(act.get("mode") or "")
+            if mode in self._REMOTE_MODES:
+                self.send_command({"type": "mode.set", "mode": mode})
+
+    def _remote_refuse(self, text: str) -> None:
+        self._add(Entry("notice", text="Пульт: " + text))
+        self.remote.publish("event", {"type": "notice", "level": "warn", "text": text})
 
     def open_pult(self, arg: str = "") -> None:
         """/pult: провайдеры, скан сети, ключи и модели (ui/pult.py);
@@ -2083,7 +2283,11 @@ class ChatApp:
 
     def next_timeout(self):
         if not self.needs_frame(self._clock()):
-            return self.updater.timeout()
+            wait = self.updater.timeout()
+            if self.remote is not None and self.remote.active:
+                # Действия телефона выполняет этот цикл — не спать долго.
+                wait = 0.25 if wait is None else min(wait, 0.25)
+            return wait
         if self._low_perf():
             return max(self.scheduler.frame_interval, self._LOW_INTERVAL)
         return self.scheduler.frame_interval
@@ -2556,6 +2760,10 @@ class ChatApp:
             self.done = True
         elif cmd == "/pult":
             self.open_pult(rest)
+        elif cmd == "/pair":
+            self.pair_command(rest)
+        elif cmd == "/remote":
+            self.remote_command(rest)
         elif cmd == "/newmoon":
             self.newmoon_command(rest)
         elif cmd == "/keep":
@@ -4962,6 +5170,18 @@ class ChatApp:
         elif entry.kind == "notice":
             for line in wrap_text(entry.text, w):
                 add([(line, "notice")])
+        elif entry.kind == "qr":
+            # QR не переносится: узко — только ссылка.
+            if entry.items and max(len(x) for x in entry.items) <= w:
+                for line in entry.items:
+                    add([(line, "bold")])
+            else:
+                add([("Окно узковато для QR — открой ссылку на телефоне:", "notice")])
+            for line in wrap_text(entry.text, w):
+                add([(line, "link")])
+            if entry.summary:
+                for line in wrap_text(entry.summary, w):
+                    add([(line, "notice")])
         elif entry.kind == "error":
             for i, line in enumerate(wrap_text(entry.text, w - 2)):
                 prefix = "✗ " if i == 0 else "  "
@@ -6091,6 +6311,11 @@ def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool 
                             pass
             finally:
                 trap.uninstall()
+                if app is not None and app.remote is not None:
+                    try:
+                        app.remote.stop()
+                    except Exception:  # noqa: BLE001 — выход важнее
+                        pass
                 if app is not None:
                     # Снимок — всегда: упадёт новый код после горячей
                     # перезагрузки — прежний поднимется с последнего места.

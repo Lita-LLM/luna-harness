@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0b0d17">
+<meta name="referrer" content="no-referrer">
+<title>Луна · пульт</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="top">
+  <span class="moon" id="moon">🌕</span>
+  <div class="head">
+    <div id="title">Луна</div>
+    <div id="sub" class="dim">подключаюсь…</div>
+  </div>
+  <button id="stop" class="btn danger" hidden>Стоп</button>
+</header>
+<main id="feed"></main>
+<section id="pairing" hidden>
+  <div class="card">
+    <div class="big">🌙 Пульт Луны</div>
+    <p>Это устройство не сопряжено. В Луне на компьютере набери <code>/pair</code> и открой ссылку из QR-кода.</p>
+    <p id="pairerr" class="err"></p>
+  </div>
+</section>
+<footer id="bottom">
+  <textarea id="input" rows="1" placeholder="Сообщение Луне…" enterkeyhint="send"></textarea>
+  <button id="send" class="btn primary">➤</button>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

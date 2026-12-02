@@ -610,6 +610,12 @@ class ChatApp:
         self._want_journal = False    # журнал создать при закрытии выбиралки (--resume)
         self._restoring = False
         self.source = source if source is not None else create_source(self.settings)
+        # Источник живёт на другом хосте (luna connect): события и команды ходят
+        # по шифрованному каналу, а локальные службы (Ниблер, журнал) не нужны.
+        self.remote_client = bool(getattr(self.source, "is_remote", False))
+        self.remote_online = True
+        self._remote_sync = False  # первое состояние после снимка задаёт «занят»
+        self._cmd_origin = ""      # устройство, чью команду хост сейчас исполняет
         self.journal = self._journal  # теперь источник есть — отдать журнал и ему
         self.editor = TextEditor()
         self.entries: list = []
@@ -718,8 +724,8 @@ class ChatApp:
         """Ниблер для этого экрана; фальшивый источник — только эвристики,
         настоящий — ещё и мозг роли fast. Не вышло — чат живёт без него."""
         try:
-            if not self.settings.get("nibbler.enabled"):
-                return None
+            if self.remote_client or not self.settings.get("nibbler.enabled"):
+                return None  # у клиента замечания Ниблера хоста приходят событиями
             from ..mind.nibbler import Nibbler, make_router_brain
 
             brain = None
@@ -923,7 +929,7 @@ class ChatApp:
         elif not self._restoring:
             self.tape.append({"kind": "command", "data": dict(cmd)})
         if self.remote is not None and self.remote.active:
-            self.remote.publish("command", dict(cmd))
+            self.remote.publish("command", dict(cmd), origin=self._cmd_origin)
         self.sent_commands.append(dict(cmd))
         handler = getattr(self.source, "handle_command", None)
         if callable(handler):
@@ -1413,8 +1419,25 @@ class ChatApp:
             return []
 
     def _tunnel_missing(self, name: str, force: bool = False) -> None:
+        from ..remote import certs as _certs
         from ..remote import tunnel as _tunnel
 
+        if name == "cert":
+            # Нечем выпустить сертификат хоста: тот же порядок, что у туннеля — спросить,
+            # повтор /pair за минуту или remote.auto_install — согласие.
+            now = self._clock()
+            if force or now < self._tunnel_ask_until or bool(
+                    self.settings.get("remote.auto_install")):
+                self._tunnel_ask_until = 0.0
+                self._add(Entry("notice", text="Ставлю: " + _certs.install_plan()))
+                self.remote.install("cert")
+            else:
+                self._tunnel_ask_until = now + 60
+                self._add(Entry("notice", text=(
+                    "Для шифрования внутри туннеля нужен сертификат хоста, а выпустить его "
+                    "нечем: " + _certs.install_plan() + ". Повтори /pair в течение минуты — "
+                    "поставлю. Или поставь утилиту openssl сам.")))
+            return
         now = self._clock()
         agreed = force or now < self._tunnel_ask_until or bool(
             self.settings.get("remote.auto_install"))
@@ -1437,8 +1460,15 @@ class ChatApp:
             from ..remote import tunnel as _tunnel
 
             name = parts[1].lower() if len(parts) > 1 else ""
+            if name == "cert":
+                from ..remote import certs as _certs
+
+                remote = self._remote_obj()
+                self._add(Entry("notice", text="Ставлю: " + _certs.install_plan()))
+                remote.install("cert", then_pair=False)
+                return
             if name not in _tunnel.TOOLS:
-                self._add(Entry("notice", text="/remote install opentunnel или cloudflared"))
+                self._add(Entry("notice", text="/remote install opentunnel, cloudflared или cert"))
                 return
             from ..core import newmoon as _nm
 
@@ -1464,7 +1494,10 @@ class ChatApp:
             if not which:
                 self._add(Entry("notice", text="/remote revoke <номер|id|all>"))
                 return
-            gone = self._remote_obj().devices.revoke(which)
+            remote_obj = self._remote_obj()
+            gone = remote_obj.devices.revoke(which)
+            if remote_obj.server.secure is not None:
+                remote_obj.server.secure.sweep()  # отозванная Луна отключается сразу
             self._add(Entry("notice", text="Отозвано устройств: " + str(gone)))
             return
         lines = (remote or self._remote_obj()).status()
@@ -1473,6 +1506,8 @@ class ChatApp:
     def _remote_note(self, kind: str, payload) -> None:
         if kind == "qr":
             self._show_qr(str(payload))
+        elif kind == "missing":
+            self._tunnel_missing(str(payload))
         elif kind == "error":
             self._add(Entry("error", text=str(payload)))
         else:
@@ -1537,6 +1572,8 @@ class ChatApp:
             entry = self.pending_ask
             if entry is not None and entry.entry_id == str(act.get("id")):
                 self.ask_answer(str(act.get("text") or ""))
+        elif kind == "cmd":
+            self._remote_cmd(act)
         elif kind == "interrupt":
             if self.busy:
                 self.send_command({"type": "interrupt"})
@@ -1544,6 +1581,86 @@ class ChatApp:
             mode = str(act.get("mode") or "")
             if mode in self._REMOTE_MODES:
                 self.send_command({"type": "mode.set", "mode": mode})
+
+    # Команды, которые другая Луна может прислать на хост. Это всё, что её экран
+    # умеет отправлять агенту; «доступ к Луне есть доступ к Луне», поэтому
+    # режимы, shell и правка аргументов Предохранителя тоже разрешены.
+    _REMOTE_CMDS = ("user.message", "shell", "guard.answer", "user.answer", "interrupt",
+                    "mode.set", "undo", "redo", "compact", "btw", "rewind")
+    # Что клиент делает у себя (вид и состояние ленты) или отправляет хосту
+    # обычной командой; остальное — настройки и службы хоста, этап 3.
+    _CLIENT_SLASH = ("/exit", "/quit", "/help", "/mode", "/cost", "/context", "/undo",
+                     "/rewind", "/redo", "/compact", "/summarize", "/clear", "/panels",
+                     "/send", "/panel", "/layout", "/todo", "/theme", "/editor",
+                     "/details", "/thinking", "/btw", "/copy")
+
+    def _remote_cmd(self, act: dict) -> None:
+        """Команда другой Луны: исполняется так, как если бы её дал человек за хостом."""
+        cmd = act.get("cmd")
+        kind = cmd.get("type") if isinstance(cmd, dict) else None
+        if kind not in self._REMOTE_CMDS:
+            self._remote_refuse("Такую команду хост не принимает: " + str(kind)[:40])
+            return
+        cmd = {k: v for k, v in cmd.items() if k != "notes"}  # замечания — только от Ниблера хоста
+        self._cmd_origin = str(act.get("origin") or "")
+        try:
+            if kind == "guard.answer":
+                entry, decision = self.pending_guard, str(cmd.get("decision") or "")
+                if (entry is not None and entry.entry_id == str(cmd.get("id"))
+                        and decision in ("yes", "no", "always", "stop")):
+                    args = cmd.get("args")
+                    self.guard_answer(decision, args if isinstance(args, dict) else None,
+                                      str(cmd.get("text") or ""))
+            elif kind == "user.answer":
+                entry = self.pending_ask
+                if entry is not None and entry.entry_id == str(cmd.get("id")):
+                    self.ask_answer(str(cmd.get("text") or ""))
+            elif kind == "mode.set":
+                if str(cmd.get("mode") or "") in MODES:
+                    self.send_command({"type": "mode.set", "mode": str(cmd["mode"])})
+            elif kind == "interrupt":
+                if self.busy:
+                    self.send_command({"type": "interrupt"})
+            elif kind in ("user.message", "shell"):
+                if str(cmd.get("text") or cmd.get("command") or "").strip():
+                    self._restore_command(cmd)  # видимый эффект на экране хоста
+                    self.send_command(cmd)
+            else:
+                self.send_command(cmd)
+        finally:
+            self._cmd_origin = ""
+
+    def _remote_client_event(self, ev: dict) -> None:
+        """Служебные события клиента (remote.*): снимок, чужая команда, состояние."""
+        kind = ev.get("type")
+        if kind == "remote.reset":
+            self._restoring = True  # снимок ленты не пишется в журнал и не звенит
+            self.entries.clear()
+            self.queue.clear()
+            self.todos = []
+            self.tape.clear()
+            self._feed_redo.clear()
+            self.context_pct, self.cost, self.busy = 0, 0.0, False
+            self.panel_data = PanelData()
+            self._remote_sync = True
+        elif kind == "remote.live":
+            self._restoring = False
+        elif kind == "remote.command":
+            cmd = ev.get("cmd")
+            if isinstance(cmd, dict):
+                self._restore_command(cmd)  # человек за хостом написал — только в ленту
+        elif kind == "remote.state":
+            self.remote_online = bool(ev.get("online"))
+            if not self.remote_online:
+                return
+            if self._remote_sync:
+                self.busy = bool(ev.get("busy"))
+                self._remote_sync = False
+            self.model = str(ev.get("model") or self.model)
+            self.mode = str(ev.get("mode") or self.mode)
+            if ev.get("title"):
+                self.session_title = str(ev["title"])
+        self._last_change = self._clock()
 
     def _remote_refuse(self, text: str) -> None:
         self._add(Entry("notice", text="Пульт: " + text))
@@ -2331,6 +2448,9 @@ class ChatApp:
         return None
 
     def on_agent_event(self, ev: dict) -> None:
+        if str(ev.get("type") or "").startswith("remote."):
+            self._remote_client_event(ev)
+            return
         if self.journal is not None and not self._restoring:
             self.journal.append_event(ev)
         elif not self._restoring:
@@ -2696,6 +2816,10 @@ class ChatApp:
                 self._add(Entry("shell", text=command))
                 self.send_command({"type": "shell", "command": command})
             return
+        if text.startswith("#") and self.remote_client:
+            self._add(Entry("notice", text="Заметки в память проекта пишутся на хосте — "
+                                           "скажи Луне словами, она запишет там."))
+            return
         if text.startswith("#"):
             note = text[1:].strip()
             from ..core import newmoon as _nm
@@ -2756,6 +2880,11 @@ class ChatApp:
             if canonical is not None:
                 cmd = "/" + canonical
         rest = text[len(raw):].strip()
+        if self.remote_client and cmd not in self._CLIENT_SLASH:
+            self._add(Entry("notice", text="Эта команда работает только на самом хосте, а "
+                                           "отсюда по сети пока доступны: "
+                                           + ", ".join(sorted(self._CLIENT_SLASH)) + "."))
+            return
         if cmd in ("/exit", "/quit"):
             self.done = True
         elif cmd == "/pult":
@@ -6130,13 +6259,16 @@ HANDOFF = None         # последний снимок сессии (ui/update
 def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool = True,
              continue_last: bool = False, resume: str | None = None,
              open_pult: bool = False, newmoon: bool = False,
-             handoff: dict | None = None) -> int:
+             handoff: dict | None = None, connect=None) -> int:
     """Полноэкранный чат: терминал, цикл ввода, источник событий.
 
     handoff — снимок сессии от горячей перезагрузки: без заставки и без
     выбора сессии, лента и память — из него (ui/updater.py).
+    connect — готовый RemoteSource (luna connect): экран показывает сессию
+    другого хоста, своих сессий, журнала и блокировки каталога у него нет.
     """
     global HANDOFF
+    import contextlib
     import sys
 
     from ..core import newmoon as _nm
@@ -6167,17 +6299,20 @@ def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool 
     # сессии (ни одной реплики человека) уходят сами — при старте все,
     # при выходе ещё и текущая проверка не нужна: текущую не трогаем.
     try:
-        from ..core.sessions import drop_empty_sessions, purge_trash
+        if connect is None:  # клиент чужой сессии свои сессии не трогает
+            from ..core.sessions import drop_empty_sessions, purge_trash
 
-        purge_trash(data, int(settings.get("chat.sessions_trash_days") or 7))
-        if settings.get("chat.sessions_drop_empty"):
-            drop_empty_sessions(data)
+            purge_trash(data, int(settings.get("chat.sessions_trash_days") or 7))
+            if settings.get("chat.sessions_drop_empty"):
+                drop_empty_sessions(data)
     except Exception:  # noqa: BLE001 — уборка не имеет права ронять старт
         pass
     # Пока экран наш, ошибки потоков и stderr уходят в лог, а не поверх
     # ленты (ЗАДАЧА-06, п. 2): лог — LUNA_HOME/logs/chat-<время>.log.
     trap = ErrorTrap(data.logs / ("chat-" + time.strftime("%Y%m%d-%H%M%S") + ".log"))
-    if handoff:
+    if connect is not None:
+        journal, restored, picker_first, open_note = None, [], False, None
+    elif handoff:
         journal, restored, picker_first, open_note = None, list(handoff.get("tape") or []), False, None
         if handoff.get("journal_path"):
             from ..core.sessions import SessionJournal
@@ -6186,7 +6321,7 @@ def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool 
     else:
         journal, restored, picker_first, open_note = _open_session(
             settings, data, continue_last, fake, resume)
-    with RunLock(data.root):
+    with (contextlib.nullcontext() if connect is not None else RunLock(data.root)):
         with term:
             trap.install()
             app = None
@@ -6196,7 +6331,8 @@ def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool 
                 if splash_first and play_splash(term, screen, settings, bus, started_at) == "exit":
                     return 0
                 app = ChatApp(bus, settings, Scheduler(), term.caps.glyph_mode,
-                              source=create_source(settings, fake=fake), trap=trap,
+                              source=connect if connect is not None else create_source(settings, fake=fake),
+                              trap=trap,
                               copy_hook=lambda text: _copy_to_clipboard(text, term),
                               journal=journal, data=data)
                 # Хуки живого терминала (ЗАДАЧА-20): уровень цвета для fade,
@@ -6254,6 +6390,11 @@ def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool 
                     app._add(Entry("notice", text=phrases.event_phrase("newmoon")
                                    or "Новолуние."))
                     app.open_newmoon_confirm()
+                if connect is not None:
+                    app._add(Entry("notice", text=(
+                        "Подключено к хосту " + connect.host_name + " по шифрованному каналу. "
+                        "Это его сессия: сообщения, ответы Предохранителю и Стоп идут туда. "
+                        "/exit выходит только отсюда, хост продолжает работу.")))
                 app.start_source()
                 # Каждый шаг цикла — под защитой: ошибка в одной клавише,
                 # событии или кадре раньше роняла всю Луну посреди работы.
@@ -6311,6 +6452,11 @@ def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool 
                             pass
             finally:
                 trap.uninstall()
+                if connect is not None:
+                    try:
+                        connect.close()  # прощание хосту, чтобы сессия не висела до таймаута
+                    except Exception:  # noqa: BLE001 — выход важнее
+                        pass
                 if app is not None and app.remote is not None:
                     try:
                         app.remote.stop()

@@ -200,7 +200,7 @@ class ChatRemoteTest(unittest.TestCase):
         entry = self.app.entries[-1]
         self.assertEqual(entry.kind, "qr")
         self.assertTrue(entry.items)
-        token = entry.text.split("#pair=")[1]
+        token = entry.text.split("#pair=")[1].split("&")[0]  # дальше &fp= для другой Луны
         status, body, _ = call("http://127.0.0.1:" + str(port), "/api/pair", {"token": token})
         self.assertEqual(status, 200)
         # Сообщение с ПК видно телефону; сообщение телефона — как с клавиатуры.

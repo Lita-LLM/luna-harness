@@ -299,7 +299,7 @@ async function loop() {
 }
 
 async function pairFromHash() {
-  const m = location.hash.match(/pair=([\w-]+)/);
+  const m = location.hash.match(/pair=([\w-]+)/); // дальше может идти &fp=… для другой Луны
   if (!m) return;
   history.replaceState(null, "", location.pathname);
   try {

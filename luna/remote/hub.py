@@ -34,10 +34,12 @@ class Hub:
 
     # --- со стороны чата (главный поток) -----------------------------------
 
-    def publish(self, kind: str, data: dict) -> None:
+    def publish(self, kind: str, data: dict, origin: str = "") -> None:
         if not isinstance(data, dict):
             return
         item = {"kind": kind, "data": _slim(data)}
+        if origin:
+            item["origin"] = origin  # кто прислал команду: его эхо ему не нужно
         size = _size(item)
         with self._cond:
             self._seq += 1

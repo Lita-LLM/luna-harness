@@ -101,7 +101,7 @@ _f("remote.tunnel", "choice", "auto",
    "Туннель пульта наружу: auto — opentunnel, иначе cloudflared; none — только /pair lan",
    ("auto", "opentunnel", "cloudflared", "none"), human_only=True)
 _f("remote.auto_install", "bool", False,
-   "Ставить туннель без вопроса, если его нет (иначе /pair спросит: повтор — согласие)",
+   "Ставить туннель и библиотеку для сертификата без вопроса, если их нет (иначе /pair спросит: повтор — согласие)",
    human_only=True)
 _f("agent.stall_nudges", "int", 2, "Сколько раз за ход подтолкнуть модель, если она пообещала действие, написала вызов тула текстом или ответила пустотой; 0 — не подталкивать")
 _f("agent.mode", "choice", "normal", "Режим Предохранителя по умолчанию",

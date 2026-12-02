@@ -41,6 +41,8 @@ USAGE = """Лунапарк — сессионный ИИ-агент.
   luna                      чат с агентом (заставка, затем полноэкранный чат)
   luna --continue           продолжить последнюю сессию этого каталога
   luna --resume [id]        выбрать сессию из списка до чата; с id или его началом — сразу в неё
+  luna connect <ссылка|имя> подключиться к Луне на другом ПК (на нём /pair): её сессия
+                            в этом же экране, канал зашифрован внутри туннеля
   luna doctor               самопроверка: Python, терминал, каталоги, настройки
   luna settings             список настроек со значениями и источниками
   luna set <ключ> <значение>  изменить настройку (например: luna set ui.splash off)
@@ -563,6 +565,10 @@ def main(argv: list[str] | None = None) -> int:
             return run_models(settings=Settings(), secrets=Secrets(data.secrets))
         if cmd == "manners":
             return _cmd_manners(rest)
+        if cmd == "connect":
+            from .remote.client import run_connect
+
+            return run_connect(rest)
         if cmd == "doctor":
             from .diagnostics.doctor import run_doctor
 

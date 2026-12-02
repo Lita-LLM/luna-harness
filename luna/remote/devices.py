@@ -47,8 +47,11 @@ class Devices:
             self._fails = 0
         return token
 
-    def pair(self, token: str, name: str = "") -> str | None:
-        """Одноразовый токен → токен устройства; None — нет, истёк или блок."""
+    def pair(self, token: str, name: str = "", kind: str = "web") -> str | None:
+        """Одноразовый токен → токен устройства; None — нет, истёк или блок.
+
+        kind: web — страница в браузере (права урезаны), luna — другая Луна
+        по шифрованному каналу (полный доступ)."""
         with self._lock:
             now = self._clock()
             if self._fails >= PAIR_FAILS:
@@ -61,6 +64,7 @@ class Devices:
             self._devices.append({
                 "id": secrets.token_hex(4),
                 "name": _clean_name(name),
+                "kind": "luna" if kind == "luna" else "web",
                 "hash": _hash(device),
                 "created": now,
                 "seen": now,
@@ -79,6 +83,7 @@ class Devices:
             now = self._clock()
             for dev in self._devices:
                 if secrets.compare_digest(dev["hash"], digest) and dev["expires"] > now:
+                    dev.setdefault("kind", "web")
                     dev["seen"] = now
                     # Отметку «был» пишем не чаще раза в минуту: опрос частый.
                     if now - self._dirty_seen > 60:

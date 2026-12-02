@@ -452,13 +452,106 @@ class LunaToLunaTest(unittest.TestCase):
 
     def test_host_only_commands_are_refused_on_client(self):
         before = len(self.client.entries)
-        self.client.submit_text("/pult")
-        self.client.submit_text("/sessions")
-        self.client.submit_text("#заметка")
+        for text in ("/pult", "/pair", "/reload", "/memory", "#заметка"):
+            self.client.submit_text(text)
         notices = [e.text for e in self.client.entries[before:]]
-        self.assertEqual(len(notices), 3)
-        self.assertTrue(all(("хосте" in t) for t in notices), notices)
+        self.assertEqual(len(notices), 5)
+        self.assertTrue(all(("хост" in t) for t in notices), notices)
         self.assertEqual(self.host_source.commands, [])
+        self.assertIsNone(self.host.picker)
+
+    def test_host_refuses_host_only_command_even_if_client_lies(self):
+        # Клиент мог быть кривым или злым: граница держится и на хосте.
+        for text in ("/pult", "/reload", "/remote revoke all", "//x", "обычный текст"):
+            self.src.handle_command({"type": "slash", "text": text})
+        self.pump(lambda: False, 1.5)  # дать хосту обработать всё присланное
+        self.assertIsNone(self.host.picker)
+        self.assertFalse(self.host.done)
+        self.assertEqual(self.remote.devices.list()[0]["kind"], "luna")  # устройства целы
+
+    def test_host_command_output_comes_back_to_client(self):
+        self.client.submit_text("/status")
+        self.pump(lambda: any(t.startswith("Луна ") for t in self.client_texts()))
+        self.assertTrue(any(t.startswith("Луна ") for t in self.client_texts()))
+        # Неизвестное имя может быть командой проекта хоста: отвечает он.
+        self.client.submit_text("/нечтонеизвестное")
+        self.pump(lambda: any("Не знаю команду" in t for t in self.client_texts()))
+        self.assertTrue(any("Не знаю команду" in t for t in self.client_texts()))
+        # А то, что человек сделал за хостом, видят и клиенты.
+        self.host.submit_text("/doctor")
+        self.pump(lambda: any("doctor" in t.lower() or "python" in t.lower()
+                              for t in self.client_texts()[3:]))
+
+    def test_host_picker_is_mirrored_and_driven_by_keys(self):
+        from luna.ui.keys import Key
+
+        self.client.submit_text("/model")
+        self.pump(lambda: self.client.picker is not None)
+        self.assertEqual(self.client._picker_kind, "remote")
+        self.assertIsNotNone(self.host.picker)
+        self.assertEqual(self.client.picker.title, self.host.picker.title)
+        self.assertEqual([i.key for i in self.client.picker.items],
+                         [i.key for i in self.host.picker.items])
+        first = self.host.picker._sel_key
+        self.client.handle_key(Key(name="down"))
+        self.pump(lambda: self.host.picker is not None and self.host.picker._sel_key != first)
+        self.assertNotEqual(self.host.picker._sel_key, first)
+        self.pump(lambda: self.client.picker._sel_key == self.host.picker._sel_key)
+        self.assertEqual(self.client.picker._sel_key, self.host.picker._sel_key)
+        # Печать в поиск выбиралки идёт к хосту и возвращается в снимке.
+        self.client.handle_key(Key(name="m", char="m"))
+        self.pump(lambda: self.host.picker is not None and self.host.picker.filter == "m")
+        self.assertEqual(self.host.picker.filter, "m")
+        self.pump(lambda: self.client.picker is not None and self.client.picker.filter == "m")
+        self.assertEqual(self.client.picker.filter, "m")
+        # Esc закрывает выбиралку на хосте, а следом и у клиента.
+        self.client.handle_key(Key(name="esc"))
+        self.pump(lambda: self.host.picker is None and self.client.picker is None)
+        self.assertIsNone(self.host.picker)
+        self.assertIsNone(self.client.picker)
+        # Клавиша без открытой выбиралки не попадает ни в ввод хоста, ни в Предохранитель.
+        self.src.handle_command({"type": "ui.key", "key": {"name": "enter", "char": "", "mods": []}})
+        self.pump(lambda: False, 0.5)
+        self.assertEqual(self.host_source.commands, [])
+
+    def test_ui_key_cannot_answer_guard(self):
+        self.host_source.pending.append({"type": "guard.ask", "id": "g9", "tool": "bash",
+                                         "args": {"command": "rm x"}, "intent": "удалить"})
+        self.pump(lambda: self.host.pending_guard is not None)
+        self.src.handle_command({"type": "ui.key", "key": {"name": "enter", "char": "", "mods": []}})
+        self.pump(lambda: False, 0.5)
+        self.assertIsNotNone(self.host.pending_guard)  # Enter из чужой выбиралки не «да»
+
+    def test_secret_typing_never_returns_to_client(self):
+        from luna.ui.picker import Picker, PickerItem
+
+        self.host.picker = Picker("Ключ", [PickerItem(key="a", title="A")])
+        self.host._picker_kind = "models"
+        self.host.picker._input_prompt = "Ключ провайдера"
+        self.host.picker._input_secret = True
+        self.host.picker._input_text = "hunter2-секрет"
+        snap = self.host._picker_snapshot()
+        self.assertEqual(snap["typed"], len("hunter2-секрет"))
+        self.assertNotIn("hunter2", json.dumps(snap, ensure_ascii=False))
+        self.pump(lambda: self.client.picker is not None)
+        self.assertEqual(self.client.picker._input_text, "x" * len("hunter2-секрет"))
+        # Пульт ИИ с ключами и выбиралки с внешним редактором наружу не зеркалятся.
+        for kind in ("pult", "newmoon", "manners"):
+            self.host._picker_kind = kind
+            self.assertIsNone(self.host._picker_snapshot())
+
+    def test_client_loop_never_sleeps_until_a_key(self):
+        # События хоста приходят сами: цикл экрана клиента обязан просыпаться без ввода,
+        # иначе в живом терминале новое видно только после нажатия клавиши.
+        wait = self.client.next_timeout()
+        self.assertIsNotNone(wait)
+        self.assertLessEqual(wait, 0.1)
+
+    def test_browser_does_not_get_host_picker(self):
+        hub = self.remote.hub
+        hub.set_state(private=True, picker={"title": "секретные модели"})
+        self.assertNotIn("picker", hub.since("", 0)["state"])
+        self.assertIn("picker", hub.since("", 0, private=True)["state"])
 
     def test_new_snapshot_on_host_session_change(self):
         self.host_source.pending.append({"type": "agent.text", "text": "старая сессия"})

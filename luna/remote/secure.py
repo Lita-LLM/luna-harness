@@ -356,7 +356,7 @@ class SecureHost:
                 self._deny(s, "устройство отозвано")
                 return
             self._reap()
-            res = self.hub.since(epoch, after, wait=PUMP_WAIT)
+            res = self.hub.since(epoch, after, wait=PUMP_WAIT, private=True)
             epoch, after = res["epoch"], res["seq"]
             if s.dead:
                 return

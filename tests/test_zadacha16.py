@@ -53,6 +53,10 @@ class CommandsTest(unittest.TestCase):
                 app.submit_text("/" + name)
                 if name in ("help", "panels", "model", "mcp", "agents", "theme"):
                     self.assertIsNotNone(app.picker)
+                # /new открывает файл сессии; без закрытия Windows не даёт убрать
+                # временную папку, пока сборщик мусора не доберётся до экрана.
+                if app.journal is not None:
+                    app.journal.close()
 
     def test_help_is_picker_with_all_commands(self):
         app = make_app(self)

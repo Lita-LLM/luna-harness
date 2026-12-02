@@ -616,6 +616,9 @@ class ChatApp:
         self.remote_online = True
         self._remote_sync = False  # первое состояние после снимка задаёт «занят»
         self._cmd_origin = ""      # устройство, чью команду хост сейчас исполняет
+        self._event_depth = 0      # >0 — запись ленты рождена событием, зеркалить её не надо
+        self._remote_picker_sent = None   # снимок выбиралки, ушедший другим Лунам
+        self._remote_picker_snap = None   # у клиента: последний снимок выбиралки хоста
         self.journal = self._journal  # теперь источник есть — отдать журнал и ему
         self.editor = TextEditor()
         self.entries: list = []
@@ -786,6 +789,8 @@ class ChatApp:
             except Exception as exc:  # noqa: BLE001 — одно кривое событие не роняет чат
                 self.stumble("Событие " + str((ev or {}).get("type") if isinstance(ev, dict)
                                               else type(ev).__name__), exc)
+        if self.remote_client and self._remote_picker_snap is not None and self.picker is None:
+            self._sync_remote_picker()
         if self.remote is not None:
             try:
                 self._remote_tick(events)
@@ -926,11 +931,12 @@ class ChatApp:
     def send_command(self, cmd: dict) -> None:
         if self.journal is not None:
             self.journal.append_command(cmd)
-        elif not self._restoring:
+        elif not self._restoring and cmd.get("type") != "ui.key":
             self.tape.append({"kind": "command", "data": dict(cmd)})
         if self.remote is not None and self.remote.active:
             self.remote.publish("command", dict(cmd), origin=self._cmd_origin)
-        self.sent_commands.append(dict(cmd))
+        if cmd.get("type") != "ui.key":  # клавиши выбиралки — шум, не история
+            self.sent_commands.append(dict(cmd))
         handler = getattr(self.source, "handle_command", None)
         if callable(handler):
             handler(cmd)
@@ -1545,6 +1551,10 @@ class ChatApp:
 
         remote.hub.set_state(busy=bool(self.busy), model=str(self.model), mode=str(self.mode),
                              title=str(self.session_title or ""), newmoon=_nm.active())
+        snap = self._picker_snapshot()
+        if snap != self._remote_picker_sent:
+            self._remote_picker_sent = snap
+            remote.hub.set_state(private=True, picker=snap)
 
     def _remote_action(self, act: dict) -> None:
         kind = act.get("type")
@@ -1586,10 +1596,23 @@ class ChatApp:
     # умеет отправлять агенту; «доступ к Луне есть доступ к Луне», поэтому
     # режимы, shell и правка аргументов Предохранителя тоже разрешены.
     _REMOTE_CMDS = ("user.message", "shell", "guard.answer", "user.answer", "interrupt",
-                    "mode.set", "undo", "redo", "compact", "btw", "rewind")
+                    "mode.set", "undo", "redo", "compact", "btw", "rewind", "slash", "ui.key")
+    # Слэш-команды, которые Луна-клиент отдаёт хосту текстом: они правят его настройки и
+    # службы. Ответ хоста приходит записями ленты, а открытую выбиралку клиент рисует по
+    # снимку и пересылает ей клавиши (логику выбиралок не дублируем).
+    _HOST_SLASH = ("/model", "/models", "/profile", "/effort", "/sessions", "/resume",
+                   "/continue", "/new", "/rename", "/delete", "/mcp", "/agents", "/cells",
+                   "/add-dir", "/status", "/doctor", "/checkup", "/export", "/bug")
+    # Только за самим хостом: ключи и пароли, жизнь процесса, внешний редактор на его
+    # терминале, панели его экрана.
+    _HOST_ONLY = ("/pult", "/pair", "/remote", "/newmoon", "/keep", "/update", "/reload",
+                  "/memory", "/manners", "/diff")
+    # Выбиралки, которые наружу не зеркалятся (ключи; внешний редактор; подтверждение моделей).
+    _MIRROR_SKIP = ("pult", "newmoon", "manners")
     # Что клиент делает у себя (вид и состояние ленты) или отправляет хосту
     # обычной командой; остальное — настройки и службы хоста, этап 3.
-    _CLIENT_SLASH = ("/exit", "/quit", "/help", "/mode", "/cost", "/context", "/undo",
+    _CLIENT_SLASH = ("/exit", "/quit", "/help", "/mode", "/cost", "/usage", "/context", "/init",
+                     "/review", "/undo",
                      "/rewind", "/redo", "/compact", "/summarize", "/clear", "/panels",
                      "/send", "/panel", "/layout", "/todo", "/theme", "/editor",
                      "/details", "/thinking", "/btw", "/copy")
@@ -1621,6 +1644,10 @@ class ChatApp:
             elif kind == "interrupt":
                 if self.busy:
                     self.send_command({"type": "interrupt"})
+            elif kind == "slash":
+                self._remote_slash(str(cmd.get("text") or ""))
+            elif kind == "ui.key":
+                self._remote_ui_key(cmd.get("key"))
             elif kind in ("user.message", "shell"):
                 if str(cmd.get("text") or cmd.get("command") or "").strip():
                     self._restore_command(cmd)  # видимый эффект на экране хоста
@@ -1649,10 +1676,19 @@ class ChatApp:
             cmd = ev.get("cmd")
             if isinstance(cmd, dict):
                 self._restore_command(cmd)  # человек за хостом написал — только в ленту
+        elif kind == "remote.ui":
+            ui = ev.get("ui") or {}
+            if ui.get("type") == "ui.entry" and ui.get("kind") in ("notice", "error", "help"):
+                self._add(Entry(str(ui["kind"]), text=str(ui.get("text") or "")))
         elif kind == "remote.state":
             self.remote_online = bool(ev.get("online"))
             if not self.remote_online:
+                self._remote_picker_snap = None
+                self._sync_remote_picker()  # связи нет: чужая выбиралка не должна держать экран
                 return
+            if "picker" in ev:
+                self._remote_picker_snap = ev.get("picker") or None
+                self._sync_remote_picker()
             if self._remote_sync:
                 self.busy = bool(ev.get("busy"))
                 self._remote_sync = False
@@ -1662,8 +1698,108 @@ class ChatApp:
                 self.session_title = str(ev["title"])
         self._last_change = self._clock()
 
+    def _client_slash(self, cmd: str, rest: str) -> None:
+        """Луна-клиент: команда не из его набора — хосту текстом или отказ."""
+        if cmd in self._HOST_ONLY:
+            self._add(Entry("notice", text="Команда " + cmd + " настраивает сам хост (ключи, "
+                                           "процесс, его редактор и экран) — набери её на хосте."))
+            return
+        known = {"/" + name for name, _desc in COMMANDS}
+        if cmd in self._HOST_SLASH or cmd not in known:
+            # Неизвестное имя может оказаться командой навыка или проекта хоста: решает он.
+            self.send_command({"type": "slash", "text": cmd + (" " + rest if rest else "")})
+            return
+        self._add(Entry("notice", text="Эта команда у клиента не работает: " + cmd))
+
+    def _remote_slash(self, text: str) -> None:
+        """Слэш-команда другой Луны: как будто её набрали за хостом."""
+        text = text.strip()
+        name = text.split()[0].lower() if text.startswith("/") and not text.startswith("//") else ""
+        known = {"/" + n for n, _d in COMMANDS}
+        if not name or name in self._HOST_ONLY or (name in known and name not in self._HOST_SLASH):
+            self._remote_refuse("Команда " + (name or text[:20]) + " с другой Луны не принимается.")
+            return
+        self._cmd_origin = ""  # ответ нужен и ей самой: сообщение, что соберёт команда, вернётся
+        self._slash(text)
+
+    def _remote_ui_key(self, raw) -> None:
+        """Клавиша другой Луны для выбиралки, открытой на хосте (только ей, не вводу)."""
+        if (not isinstance(raw, dict) or self.picker is None
+                or self._picker_kind in self._MIRROR_SKIP):
+            return
+        mods = raw.get("mods") if isinstance(raw.get("mods"), list) else []
+        self._picker_key(Key(name=str(raw.get("name") or "")[:24],
+                             char=str(raw.get("char") or "")[:8],
+                             mods=frozenset(m for m in mods if m in ("ctrl", "alt", "shift"))))
+
+    def _picker_snapshot(self) -> dict | None:
+        """Выбиралка хоста для рисования у другой Луны. Секрет наружу не уходит: только длина."""
+        p = self.picker
+        if p is None or self._picker_kind in self._MIRROR_SKIP:
+            return None
+
+        def cut(value, limit):
+            return str(value or "")[:limit]
+
+        return {"title": cut(p.title, 200), "hint": cut(p.hint, 400),
+                "preview_lines": p.preview_lines, "kind": self._picker_kind,
+                "items": [{"key": cut(i.key, 200), "title": cut(i.title, 300),
+                           "detail": cut(i.detail, 300), "mark": cut(i.mark, 8),
+                           "preview": cut(i.preview, 1500)} for i in p.items[:400]],
+                "filter": cut(p.filter, 200), "sel": p._sel_key, "scroll": p.scroll,
+                "confirm": cut(p._confirm_prompt, 300), "prompt": cut(p._input_prompt, 300),
+                "secret": bool(p._input_secret),
+                "typed": len(p._input_text) if p._input_secret else cut(p._input_text, 400)}
+
+    def _sync_remote_picker(self) -> None:
+        """Луна-клиент: нарисовать выбиралку хоста по снимку (или убрать)."""
+        snap = self._remote_picker_snap
+        if not snap:
+            if self._picker_kind == "remote":
+                self.picker, self._picker_kind = None, ""
+            return
+        if self.picker is not None and self._picker_kind != "remote":
+            return  # открыто своё окно: выбиралка хоста появится, когда оно закроется
+        items = [PickerItem(key=str(i.get("key", "")), title=str(i.get("title", "")),
+                            detail=str(i.get("detail", "")), mark=str(i.get("mark", "")),
+                            preview=str(i.get("preview", "")))
+                 for i in snap.get("items") or [] if isinstance(i, dict)]
+        if self.picker is None or self._picker_kind != "remote":
+            self.picker = Picker(str(snap.get("title") or ""), items,
+                                 hint=str(snap.get("hint") or ""),
+                                 preview_lines=int(snap.get("preview_lines") or 5),
+                                 now=self._clock())
+            self._picker_kind = "remote"
+        else:
+            self.picker.title = str(snap.get("title") or "")
+            self.picker.hint = str(snap.get("hint") or "")
+            self.picker.set_items(items)
+        p = self.picker
+        p.filter = str(snap.get("filter") or "")
+        if snap.get("sel") is not None:
+            p._sel_key = snap["sel"]
+        p.scroll = int(snap.get("scroll") or 0)
+        p._confirm_prompt = str(snap.get("confirm") or "")
+        p._input_prompt = str(snap.get("prompt") or "")
+        p._input_secret = bool(snap.get("secret"))
+        typed = snap.get("typed")
+        p._input_text = "x" * int(typed or 0) if p._input_secret else str(typed or "")
+        self._last_change = self._clock()
+
+    def _remote_picker_key(self, key: Key) -> None:
+        """Клавиша в выбиралке хоста уходит хосту: решает он, а мы лишь рисуем."""
+        if not self.remote_online and key.name == "esc":
+            self.picker, self._picker_kind = None, ""  # связи нет — хотя бы выйти
+            return
+        self.send_command({"type": "ui.key", "key": {
+            "name": key.name, "char": key.char, "mods": sorted(key.mods)}})
+
     def _remote_refuse(self, text: str) -> None:
-        self._add(Entry("notice", text="Пульт: " + text))
+        self._event_depth += 1  # событие ниже уже несёт текст — зеркало второй раз не нужно
+        try:
+            self._add(Entry("notice", text="Пульт: " + text))
+        finally:
+            self._event_depth -= 1
         self.remote.publish("event", {"type": "notice", "level": "warn", "text": text})
 
     def open_pult(self, arg: str = "") -> None:
@@ -2061,6 +2197,9 @@ class ChatApp:
         if picker is None:
             return
         self._last_change = self._clock()
+        if self._picker_kind == "remote":
+            self._remote_picker_key(key)
+            return
         if self._picker_kind == "sessions" and picker.mode == "list" \
                 and not picker.filter:
             # Пробел и Del выбиралка сама не знает — это уборка сессий.
@@ -2404,6 +2543,10 @@ class ChatApp:
             if self.remote is not None and self.remote.active:
                 # Действия телефона выполняет этот цикл — не спать долго.
                 wait = 0.25 if wait is None else min(wait, 0.25)
+            if self.remote_client:
+                # События хоста приходят сами и в любой момент, а ход идёт не у нас:
+                # ждать клавишу нельзя, иначе новое появится только после нажатия.
+                wait = 0.1 if wait is None else min(wait, 0.1)
             return wait
         if self._low_perf():
             return max(self.scheduler.frame_interval, self._LOW_INTERVAL)
@@ -2415,6 +2558,11 @@ class ChatApp:
         entry.born = self._clock()
         self.entries.append(entry)
         self._last_change = entry.born
+        remote = getattr(self, "remote", None)
+        if (remote is not None and remote.active and self._event_depth == 0
+                and not self._restoring and entry.kind in ("notice", "error", "help")):
+            # Что хост сказал сам (ответ команды) увидят и другие Луны на связи.
+            remote.publish("ui", {"type": "ui.entry", "kind": entry.kind, "text": entry.text})
         # Прокрутил вверх и читает — лента не утаскивает вниз сама; вниз
         # возвращает только своё сообщение (или выключенный ui.scroll_hold).
         if entry.kind == "user" or not self.settings.get("ui.scroll_hold", True):
@@ -2451,6 +2599,15 @@ class ChatApp:
         if str(ev.get("type") or "").startswith("remote."):
             self._remote_client_event(ev)
             return
+        # Запись, рождённая событием, у других Лун уже есть тем же событием; зеркалим
+        # только то, что экран хоста сказал сам (_add).
+        self._event_depth += 1
+        try:
+            self._on_agent_event(ev)
+        finally:
+            self._event_depth -= 1
+
+    def _on_agent_event(self, ev: dict) -> None:
         if self.journal is not None and not self._restoring:
             self.journal.append_event(ev)
         elif not self._restoring:
@@ -2881,9 +3038,7 @@ class ChatApp:
                 cmd = "/" + canonical
         rest = text[len(raw):].strip()
         if self.remote_client and cmd not in self._CLIENT_SLASH:
-            self._add(Entry("notice", text="Эта команда работает только на самом хосте, а "
-                                           "отсюда по сети пока доступны: "
-                                           + ", ".join(sorted(self._CLIENT_SLASH)) + "."))
+            self._client_slash(cmd, rest)
             return
         if cmd in ("/exit", "/quit"):
             self.done = True
@@ -4570,6 +4725,8 @@ class ChatApp:
                                         (attrs & ~_color.DIM) | _color.UNDERLINE)
 
     def _picker_mouse(self, mouse: Mouse) -> None:
+        if self._picker_kind == "remote":
+            return  # выбиралка хоста — клавишами: клик не знает, чем ответит хост
         """Мышь над выбиралкой: наведение подсвечивает, клик выбирает,
         колесо крутит список (ЗАДАЧА-20)."""
         picker = self.picker

@@ -30,6 +30,7 @@ class Hub:
         self._seq = 0
         self.epoch = secrets.token_hex(4)
         self._state: dict = {}
+        self._pstate: dict = {}  # состояние только для другой Луны (открытая выбиралка хоста)
         self._inbox: queue.Queue = queue.Queue()
 
     # --- со стороны чата (главный поток) -----------------------------------
@@ -63,10 +64,12 @@ class Hub:
             if kind in ("event", "command"):
                 self.publish(kind, rec.get("data") or {})
 
-    def set_state(self, **state) -> None:
+    def set_state(self, private: bool = False, **state) -> None:
+        """private — состояние увидят только Луны по шифрованному каналу, не браузер."""
         with self._cond:
-            if any(self._state.get(k) != v for k, v in state.items()):
-                self._state.update(state)
+            target = self._pstate if private else self._state
+            if any(target.get(k) != v for k, v in state.items()):
+                target.update(state)
                 self._seq += 1  # сдвиг номера будит ждущих и отдаёт свежее состояние
                 self._cond.notify_all()
 
@@ -83,7 +86,7 @@ class Hub:
     def push(self, action: dict) -> None:
         self._inbox.put(action)
 
-    def since(self, epoch: str, after: int, wait: float = 0.0) -> dict:
+    def since(self, epoch: str, after: int, wait: float = 0.0, private: bool = False) -> dict:
         with self._cond:
             if epoch == self.epoch and after >= self._seq and wait > 0:
                 self._cond.wait_for(lambda: epoch != self.epoch or self._seq > after,
@@ -92,7 +95,8 @@ class Hub:
             start = 0 if reset else after
             items = [(seq, item) for seq, item, _ in self._items if seq > start]
             return {"epoch": self.epoch, "seq": self._seq, "reset": bool(reset),
-                    "items": _merge(items), "state": dict(self._state)}
+                    "items": _merge(items),
+                    "state": {**self._state, **(self._pstate if private else {})}}
 
 
 def _slim(data: dict) -> dict:

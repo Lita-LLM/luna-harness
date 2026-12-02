@@ -98,6 +98,14 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:  # noqa: ARG002 — в терминал чата не пишем
         return
 
+    def handle(self) -> None:
+        # Клиент (телефон, другая Луна, туннель) вправе оборвать связь когда угодно:
+        # это штатно, а не повод печатать трейсбек в лог хоста.
+        try:
+            super().handle()
+        except (ConnectionError, OSError):
+            pass
+
     # --- маршруты ---------------------------------------------------------------
 
     def do_GET(self) -> None:  # noqa: N802

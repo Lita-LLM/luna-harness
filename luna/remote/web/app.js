@@ -285,6 +285,7 @@ async function loop() {
       epoch = data.epoch; seq = data.seq;
       Object.assign(state, data.state || {});
       for (const item of data.items || []) {
+        if (item.kind === "ui") continue; // записи интерфейса хоста — для другой Луны
         try { (item.kind === "command" ? onCommand : onEvent)(item.data || {}); }
         catch (e) { console.error(e); }
       }

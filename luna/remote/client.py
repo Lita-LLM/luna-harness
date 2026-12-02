@@ -517,6 +517,8 @@ class RemoteSource:
                     continue
                 if item.get("kind") == "event":
                     self._events.put(item["data"])
+                elif item.get("kind") == "ui":
+                    self._events.put({"type": "remote.ui", "ui": item["data"]})
                 elif item.get("kind") == "command":
                     if item.get("origin") and item.get("origin") == self.device_id:
                         continue  # своё сообщение хост пересылает обратно — оно уже в ленте

@@ -317,7 +317,7 @@ def web_fetch_tool() -> Tool:
                  "required": ["url"]}, _web_fetch)
 
 
-_SEARCH_TEXT = "Поиск в вебе цепочкой провайдеров (порядок — web.search_providers): свой SearXNG, бесплатные Exa и Parallel без ключа, DuckDuckGo, ключные Brave/Tavily/Perplexity. Ответ: заголовки, адреса, выдержки и источник. Можно выбрать движок сама полем provider (searxng, exa, parallel, duckduckgo, brave, tavily, perplexity, native; несколько — через запятую): например, если выдача пустая или нужен другой взгляд. Выбранные идут первыми; не вышло — дальше обычная цепочка. Без provider — сразу обычная цепочка."
+_SEARCH_TEXT = "Поиск в вебе цепочкой провайдеров (порядок — web.search_providers): свой SearXNG, бесплатные Exa, Parallel и You.com без ключа, DuckDuckGo, ключные Brave/Tavily/Perplexity, последней — Википедия. Ответ: заголовки, адреса, выдержки и источник. Можно выбрать движок сама полем provider (searxng, exa, parallel, duckduckgo, you, brave, tavily, perplexity, wikipedia, stackoverflow, native; несколько — через запятую): например, stackoverflow для ошибки в коде, wikipedia для справки, другой движок — если выдача пустая или нужен другой взгляд. Выбранные идут первыми; не вышло — дальше обычная цепочка. Без provider — сразу обычная цепочка."
 
 
 def _describe_search(ctx) -> str:

@@ -222,6 +222,13 @@ class HttpTransport:
 
     def _post(self, msg, timeout: float, headers: dict):
         body = json.dumps(msg, ensure_ascii=False).encode("utf-8")
+        # Без своего имени urllib шлёт «Python-urllib/…», а Cloudflare (у Exa
+        # и не только) такой отпечаток банит ошибкой 1010. Представляемся
+        # честно; заголовок сервера из mcp.json главнее.
+        if not any(key.lower() == "user-agent" for key in headers):
+            from ..net.http_client import USER_AGENT
+
+            headers = {**headers, "User-Agent": USER_AGENT}
         req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
         try:
             return self._opener(req, timeout=timeout)

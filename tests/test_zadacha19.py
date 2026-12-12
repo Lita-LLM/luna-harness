@@ -21,6 +21,7 @@ from luna.router import effort
 from luna.router.core import Router
 from luna.router.types import ChatResult, Usage
 from luna.tools.registry import ToolContext
+from luna.net.search import DEFAULT_ORDER
 from luna.tools.web import web_search_tool
 from luna.ui.anim import Scheduler
 from luna.ui.chat import ChatApp
@@ -394,6 +395,72 @@ class SearchChainTest(unittest.TestCase):
             res = self.run_search(ctx)
             self.assertFalse(res.ok)
             self.assertIn("нет ключа", res.text)
+
+    def test_wikipedia_by_query_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+
+            def fetcher(url):
+                seen.append(url)
+                return json.dumps({"query": {"search": [
+                    {"title": "Обратная сторона Луны",
+                     "snippet": "<span class=\"searchmatch\">Луны</span> не видно"}]}})
+
+            ctx = self.make_ctx(tmp, fetcher=fetcher)
+            res = web_search_tool().run(ctx, {"query": "обратная сторона луны",
+                                              "provider": "wikipedia"})
+            self.assertTrue(res.ok, res.text)
+            self.assertTrue(seen[0].startswith("https://ru.wikipedia.org/w/api.php"))
+            self.assertIn("источник: Википедия", res.text)
+            self.assertIn("https://ru.wikipedia.org/wiki/", res.text)
+            self.assertIn("Луны не видно", res.text)  # разметка вычищена
+
+    def test_stackoverflow_only_by_choice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = json.dumps({"items": [
+                {"title": "asyncio &amp; timeout", "link": "https://stackoverflow.com/q/1",
+                 "answer_count": 3, "accepted_answer_id": 7, "tags": ["python"]}]})
+            ctx = self.make_ctx(tmp, fetcher=lambda url: payload)
+            res = web_search_tool().run(ctx, {"query": "asyncio timeout",
+                                              "provider": "stackoverflow"})
+            self.assertTrue(res.ok, res.text)
+            self.assertIn("asyncio & timeout", res.text)
+            self.assertIn("есть принятый", res.text)
+            self.assertNotIn("stackoverflow", DEFAULT_ORDER)
+
+    def test_you_results_web(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = json.dumps({"results": {"web": [
+                {"title": "You итог", "url": "https://y.example", "snippets": ["выдержка"]}]}})
+            ctx = self.make_ctx(tmp, caller=lambda url, headers, tool, args: mcp_result(body))
+            res = web_search_tool().run(ctx, {"query": "python", "provider": "you"})
+            self.assertTrue(res.ok, res.text)
+            self.assertIn("источник: You.com (MCP)", res.text)
+            self.assertIn("https://y.example", res.text)
+            self.assertIn("выдержка", res.text)
+
+    def test_honest_user_agent(self):
+        """Без своего имени urllib шлёт «Python-urllib», а Cloudflare у Exa его банит."""
+        from luna.core.errors import HumanError
+        from luna.mcp.client import HttpTransport
+        from luna.net.http_client import HttpClient
+
+        seen = []
+
+        def opener(req, timeout=None):
+            seen.append(req.get_header("User-agent"))
+            raise OSError("сети нет")
+
+        with self.assertRaises(HumanError):
+            HttpTransport("https://mcp.example/mcp", {}, opener=opener).exchange(
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"}, 1.0)
+        with self.assertRaises(HumanError):
+            HttpClient(opener=opener).get_json("https://api.example/x")
+        with self.assertRaises(HumanError):  # свой заголовок вызывающего главнее
+            HttpClient(opener=opener).get_json("https://api.example/x", {"User-Agent": "Своя/2"})
+        self.assertTrue(seen[0].startswith("Luna/"), seen)
+        self.assertTrue(seen[1].startswith("Luna/"), seen)
+        self.assertEqual(seen[2], "Своя/2")
 
     def test_chosen_without_key_falls_back_to_chain(self):
         with tempfile.TemporaryDirectory() as tmp:

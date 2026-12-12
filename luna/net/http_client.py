@@ -22,6 +22,8 @@ from typing import Iterator
 # платформа будить чужой recv закрытием сокета (Windows — не умеет).
 STREAM_POLL_SEC = 0.25
 
+USER_AGENT = "Luna/1 (luna-harness)"
+
 
 def _find_socket(resp):
     """Сокет под ответом urllib: идём по цепочке fp/raw/_sock вглубь.
@@ -127,6 +129,10 @@ class HttpClient:
             return self._cancel_gen
 
     def _request(self, url: str, data: bytes | None, headers: dict, timeout: float | None):
+        # Стандартный «Python-urllib/…» Cloudflare банит (ошибка 1010):
+        # представляемся честно, если вызывающий не задал своё имя.
+        if not any(key.lower() == "user-agent" for key in headers):
+            headers = {**headers, "User-Agent": USER_AGENT}
         req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
         try:
             return self._opener(req, timeout=timeout or self.timeout)
@@ -240,7 +246,7 @@ class HttpClient:
     def get_text(self, url: str, headers: dict | None = None, timeout: float | None = None,
                  limit: int = 2_000_000) -> str:
         """GET текста страницы (web_fetch); тело ограничено, чтобы не тащить лишнее."""
-        hdrs = {"Accept": "text/html, text/plain, */*", "User-Agent": "Luna/1 (luna-harness)"}
+        hdrs = {"Accept": "text/html, text/plain, */*", "User-Agent": USER_AGENT}
         hdrs.update(headers or {})
         resp = self._request(url, None, hdrs, timeout)
         raw = resp.read(limit + 1)

@@ -227,8 +227,8 @@ _f("model.effort_guard", "str", "",
    "Усилие рассуждений роли охранника (пусто — как model.effort); значения шкалы: none, minimal, low, medium, high, xhigh, max")
 _f("model.effort_vision", "str", "",
    "Усилие рассуждений роли зрения (пусто — как model.effort); значения шкалы: none, minimal, low, medium, high, xhigh, max")
-_f("web.search_providers", "str", "searxng,exa,parallel,duckduckgo,brave,tavily,perplexity",
-   "Цепочка провайдеров web_search через запятую, в порядке попыток: searxng (только если задан web.searxng_url), exa и parallel — бесплатные hosted MCP без ключа, duckduckgo — резерв, brave/tavily/perplexity — по ключам из luna setup")
+_f("web.search_providers", "str", "searxng,exa,parallel,duckduckgo,you,brave,tavily,perplexity,wikipedia",
+   "Цепочка провайдеров web_search через запятую, в порядке попыток: searxng (только если задан web.searxng_url), exa, parallel и you — бесплатные hosted MCP без ключа, duckduckgo — резерв, brave/tavily/perplexity — по ключам из luna setup, wikipedia — последний резерв; stackoverflow — только по выбору модели")
 _f("web.exa_url", "str", "https://mcp.exa.ai/mcp",
    "Адрес hosted MCP поиска Exa (без ключа — свободный лимит; ключ — через luna setup)")
 _f("web.parallel_url", "str", "https://search.parallel.ai/mcp",

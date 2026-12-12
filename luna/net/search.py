@@ -25,6 +25,8 @@ import urllib.parse
 
 RESULT_CAP = 10
 
+YOU_URL = "https://api.you.com/mcp/free"
+
 
 class SearchError(Exception):
     """Провайдер честно не смог: цепочка идёт дальше."""
@@ -122,6 +124,10 @@ def _results_from_json(data) -> list:
             if isinstance(data.get(key), list):
                 items = data[key]
                 break
+            # You.com: {"results": {"web": [...], "news": [...]}}
+            if isinstance(data.get(key), dict) and isinstance(data[key].get("web"), list):
+                items = data[key]["web"]
+                break
         if not items and (data.get("url") or data.get("title")):
             items = [data]
     out = []
@@ -132,8 +138,9 @@ def _results_from_json(data) -> list:
         href = str(item.get("url") or item.get("link") or "")
         snippet = item.get("snippet") or item.get("content") \
             or item.get("description") or ""
-        if not snippet and isinstance(item.get("excerpts"), list):
-            snippet = " ".join(str(x) for x in item["excerpts"][:2])
+        for many in ("excerpts", "snippets"):
+            if not snippet and isinstance(item.get(many), list):
+                snippet = " ".join(str(x) for x in item[many][:2])
         if href:
             out.append((title, href, str(snippet)))
     return out
@@ -208,6 +215,57 @@ def provider_parallel(ctx, query: str) -> list:
     except (ValueError, TypeError):
         parsed = []
     return parsed or _results_from_text(text)
+
+
+def provider_you(ctx, query: str) -> list:
+    """You.com: бесплатный hosted MCP без ключа (около 100 запросов в день)."""
+    text = _mcp_text(ctx, YOU_URL, {}, "you-search", {"query": query[:400]})
+    try:
+        parsed = _results_from_json(json.loads(text))
+    except (ValueError, TypeError):
+        parsed = []
+    return parsed or _results_from_text(text)
+
+
+def _wiki_lang(query: str) -> str:
+    return "ru" if re.search(r"[а-яё]", query, re.I) else "en"
+
+
+def provider_wikipedia(ctx, query: str) -> list:
+    """Википедия: официальный API без ключа. Только энциклопедия, поэтому
+    в обычной цепочке последняя: на любой запрос что-то найдёт."""
+    lang = _wiki_lang(query)
+    url = ("https://" + lang + ".wikipedia.org/w/api.php?action=query&list=search"
+           "&format=json&srlimit=8&srsearch=" + urllib.parse.quote(query))
+    data = http_json(ctx, "GET", url, {})
+    out = []
+    for item in (data.get("query") or {}).get("search") or []:
+        title = str(item.get("title") or "")
+        if not title:
+            continue
+        href = ("https://" + lang + ".wikipedia.org/wiki/"
+                + urllib.parse.quote(title.replace(" ", "_")))
+        out.append((title, href, _clean(str(item.get("snippet") or ""))))
+    return out
+
+
+def provider_stackoverflow(ctx, query: str) -> list:
+    """Stack Overflow: официальный API Stack Exchange без ключа (около 300
+    запросов в день с адреса). Вопросы по коду и ошибкам."""
+    url = ("https://api.stackexchange.com/2.3/search/advanced?order=desc"
+           "&sort=relevance&site=stackoverflow&pagesize=8&q=" + urllib.parse.quote(query))
+    data = http_json(ctx, "GET", url, {})
+    out = []
+    for item in data.get("items") or []:
+        href = str(item.get("link") or "")
+        if not href:
+            continue
+        tags = ", ".join(str(t) for t in (item.get("tags") or [])[:5])
+        note = ("ответов: " + str(item.get("answer_count", 0))
+                + (", есть принятый" if item.get("accepted_answer_id") else "")
+                + (" · " + tags if tags else ""))
+        out.append((html.unescape(str(item.get("title") or "")), href, note))
+    return out
 
 
 def _ddg_href(href: str) -> str:
@@ -323,13 +381,28 @@ PROVIDERS = {
     "exa": ("Exa (MCP)", provider_exa),
     "parallel": ("Parallel Search (MCP)", provider_parallel),
     "duckduckgo": ("DuckDuckGo", provider_duckduckgo),
+    "you": ("You.com (MCP)", provider_you),
     "brave": ("Brave Search", provider_brave),
     "tavily": ("Tavily", provider_tavily),
     "perplexity": ("Perplexity", provider_perplexity),
+    "wikipedia": ("Википедия", provider_wikipedia),
+    "stackoverflow": ("Stack Overflow", provider_stackoverflow),
     "native": ("родной поиск провайдера", provider_native),
 }
 
-DEFAULT_ORDER = "searxng,exa,parallel,duckduckgo,brave,tavily,perplexity"
+# Википедия последней: она находит что-то почти на любой запрос и иначе
+# заслонила бы ключные движки. Stack Overflow — только по выбору модели.
+DEFAULT_ORDER = "searxng,exa,parallel,duckduckgo,you,brave,tavily,perplexity,wikipedia"
+
+# Чем движок хорош — модели в описание тула, чтобы выбирала осмысленно.
+_NOTES = {
+    "exa": "бесплатно без ключа, но с дневным лимитом",
+    "parallel": "бесплатно без ключа",
+    "you": "бесплатно без ключа, около 100 запросов в день",
+    "wikipedia": "только Википедия",
+    "stackoverflow": "только Stack Overflow: ошибки и вопросы по коду",
+    "native": "только если главная модель через OpenRouter",
+}
 
 _KEYED = ("brave", "tavily", "perplexity")
 
@@ -351,24 +424,23 @@ def readiness(ctx) -> tuple[list, list]:
     без ключа или ждёт свой SearXNG, которого нет.
     """
     ready, missing = [], []
+    order_text = str(setting(ctx, "web.search_providers", "") or DEFAULT_ORDER)
+    order = {n.strip().lower() for n in order_text.split(",") if n.strip()}
     for name in PROVIDERS:
-        if name == "searxng":
-            if setting(ctx, "web.searxng_url", ""):
-                ready.append(name)
-            else:
-                missing.append(name + " (не задан web.searxng_url)")
-        elif name in ("exa", "parallel"):
-            ready.append(name + (" (с ключом)" if _has_key(ctx, name)
-                                 else " (бесплатно без ключа, но с лимитом запросов)"))
-        elif name in _KEYED:
-            if _has_key(ctx, name):
-                ready.append(name)
-            else:
-                missing.append(name + " (нет ключа)")
-        elif name == "native":
-            ready.append("native (только если главная модель через OpenRouter)")
-        else:
-            ready.append(name)
+        if name == "searxng" and not setting(ctx, "web.searxng_url", ""):
+            missing.append(name + " (не задан web.searxng_url)")
+            continue
+        if name in _KEYED and not _has_key(ctx, name):
+            missing.append(name + " (нет ключа)")
+            continue
+        notes = []
+        if name in ("exa", "parallel") and _has_key(ctx, name):
+            notes.append("с ключом")
+        elif name in _NOTES:
+            notes.append(_NOTES[name])
+        if name not in order and name != "native":
+            notes.append("вне обычной цепочки, только через provider")
+        ready.append(name + (" (" + "; ".join(notes) + ")" if notes else ""))
     return ready, missing
 
 

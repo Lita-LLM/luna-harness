@@ -317,11 +317,28 @@ def web_fetch_tool() -> Tool:
                  "required": ["url"]}, _web_fetch)
 
 
+_SEARCH_TEXT = "Поиск в вебе цепочкой провайдеров (порядок — web.search_providers): свой SearXNG, бесплатные Exa и Parallel без ключа, DuckDuckGo, ключные Brave/Tavily/Perplexity. Ответ: заголовки, адреса, выдержки и источник. Можно выбрать движок сама полем provider (searxng, exa, parallel, duckduckgo, brave, tavily, perplexity, native; несколько — через запятую): например, если выдача пустая или нужен другой взгляд. Выбранные идут первыми; не вышло — дальше обычная цепочка. Без provider — сразу обычная цепочка."
+
+
+def _describe_search(ctx) -> str:
+    if ctx.settings is not None and not ctx.settings.get("web.enabled", True):
+        return "Поиск в вебе сейчас выключен настройкой web.enabled: не зови этот тул."
+    from ..net.search import readiness
+
+    ready, missing = readiness(ctx)
+    text = _SEARCH_TEXT + "\nСейчас готовы: " + ", ".join(ready) + "."
+    if missing:
+        text += (" Недоступны (не выбирай их в provider): " + ", ".join(missing) +
+                 ". Ключи и свой SearXNG подключает только человек: luna setup, "
+                 "luna set web.searxng_url.")
+    return text
+
+
 def web_search_tool() -> Tool:
-    return Tool("web_search", "Поиск в вебе цепочкой провайдеров (порядок — web.search_providers): свой SearXNG, бесплатные Exa и Parallel без ключа, DuckDuckGo, ключные Brave/Tavily/Perplexity. Ответ: заголовки, адреса, выдержки и источник. Можно выбрать движок сама полем provider (searxng, exa, parallel, duckduckgo, brave, tavily, perplexity, native; несколько — через запятую): например, если выдача пустая или нужен другой взгляд. Без provider — обычная цепочка.",
+    return Tool("web_search", _SEARCH_TEXT,
                 {"type": "object", "properties": {"query": {"type": "string"},
                                                   "provider": {"type": "string", "description": "Необязательно: движок или несколько через запятую"}},
-                 "required": ["query"]}, _web_search)
+                 "required": ["query"]}, _web_search, describe=_describe_search)
 
 
 def todo_tool() -> Tool:

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import threading
 import time
@@ -395,7 +396,7 @@ class Agent:
                 continue  # в plan тулы записи модели даже не выдаются (ta)
             if not self._cage_allows(tool.name, tool):
                 continue
-            specs.append(tool.spec())
+            specs.append(tool.spec(getattr(self, "ctx", None)))
         return specs
 
     def _model_label(self) -> str:
@@ -616,9 +617,11 @@ class Agent:
             user_msg = {"role": "user", "content": parts}
         self._turn_marks.append((turn, len(self._history)))
         self._history.append(user_msg)
-        max_steps = 30
+        # 0 — без потолка: в живом чате тормоз — человек (Esc) и защита от
+        # повторов; потолок нужен там, где смотреть некому (дети, -p, работники).
+        max_steps = 0
         if self.settings is not None:
-            max_steps = int(self.settings.get("agent.max_steps", 30) or 30)
+            max_steps = max(0, int(self.settings.get("agent.max_steps", 0) or 0))
         # Явный потолок клиента на один ход (luna -p --max-turns,
         # ЗАДАЧА-21): атрибут ставит клиент, настройку не трогаем.
         override = int(getattr(self, "max_steps_override", 0) or 0)
@@ -626,7 +629,8 @@ class Agent:
             max_steps = override
         reason = "end"
         try:
-            reason = self._steps(max_steps)
+            # Явный --max-turns — ровно столько вызовов модели, без итогового.
+            reason = self._steps(max_steps, summarize=override <= 0)
         except Exception as exc:  # noqa: BLE001 — ошибка хода — событие, не падение
             from ..core.errors import HumanError, unexpected
 
@@ -696,12 +700,13 @@ class Agent:
         self.publish({"type": "notice", "level": "info", "text": stall.NOTICES[kind]})
         return True
 
-    def _steps(self, max_steps: int) -> str:
+    def _steps(self, max_steps: int, summarize: bool = True) -> str:
         nudge_limit = 2
         if self.settings is not None:
             nudge_limit = max(0, int(self.settings.get("agent.stall_nudges", 2) or 0))
         nudges = 0
-        for _step in range(max_steps):
+        steps = itertools.count() if max_steps <= 0 else range(max_steps)
+        for _step in steps:
             if self._interrupt.is_set():
                 return "interrupted"
             try:
@@ -763,7 +768,42 @@ class Agent:
                               "text": "Сообщение из очереди ушло следующим шагом"})
         self.publish({"type": "notice", "level": "warn",
                       "text": "Лимит шагов исчерпан: " + str(max_steps)})
-        return "limit"
+        return self._limit_summary(max_steps) if summarize else "limit"
+
+    def _limit_summary(self, max_steps: int) -> str:
+        """Последний шаг после лимита: тулы уже не выполняются, но модель
+        говорит, на чём остановилась, — иначе ход обрывается молча.
+
+        Тулы в запрос всё равно уходят: Anthropic не принимает историю с
+        tool_use без их описаний. Вызовы из ответа просто отбрасываем.
+        """
+        from ..core.envelope import compose
+
+        text = compose("", [{"from": "harness", "text": (
+            "Лимит шагов на этот ход исчерпан (" + str(max_steps) + "). Инструменты больше "
+            "не выполнятся. Коротко скажи человеку, что успела сделать, что осталось "
+            "и с чего продолжить.")}])
+        self._history.append({"role": "user", "content": text})
+        self.publish({"type": "harness.nudge", "kind": "limit", "text": text})
+        try:
+            result = self.router.chat(self._history, self._specs(),
+                                      ref=self.model_ref, on_event=self._emit)
+        except Exception as exc:  # noqa: BLE001 — итог по желанию: лимит уже объявлен
+            if self._interrupt.is_set():
+                return "interrupted"
+            self.publish({"type": "notice", "level": "warn",
+                          "text": "Итог после лимита не получился: " + str(exc)[:200]})
+            return "limit"
+        self._summarizer.flush()
+        self._usage_event(result)
+        answer = (result.text or "").rstrip()
+        if self._interrupt.is_set():
+            answer = (answer + "\n\n[ответ прерван человеком]") if answer \
+                else "[ответ прерван человеком]"
+        if answer:
+            self._history.append({"role": "assistant", "content": answer})
+        self.publish({"type": "agent.text.done"})
+        return "interrupted" if self._interrupt.is_set() else "limit"
 
     def _run_calls(self, calls) -> str | None:
         """Выполнить вызовы шага; вернуть причину остановки хода или None."""

@@ -149,7 +149,8 @@ class UntrustedNarrowingTest(Base):
         self.assertIs(s.get("guard.enabled"), True)
         self.assertEqual(s.get("headless.allow"), "")
         self.assertEqual(s.get("agent.mode"), "normal")
-        self.assertEqual(s.get("agent.max_steps"), 30)
+        # Глобально «без потолка» (0), так что проектные 999 — сужение, не ослабление.
+        self.assertEqual(s.get("agent.max_steps"), 999)
         for key in ("model.provider", "model.base_url", "model.guard"):
             self.assertEqual(s.get(key), "", key)
         self.assertEqual(s.get("model.kind"), "openai")
@@ -170,7 +171,7 @@ class UntrustedNarrowingTest(Base):
         for key in ("guard.enabled", "guard.rules", "headless.allow", "agent.mode",
                     "model.base_url", "model.provider", "web.exa_url", "starfall.sandbox",
                     "security.trusted_projects", "guard.always_rank_projects",
-                    "plugin.api_token", "agent.max_steps"):
+                    "plugin.api_token"):
             self.assertIn(key, ignored)
         self.assertNotIn("ui.color", ignored)
         self.assertNotIn("model.main", ignored)

@@ -395,6 +395,29 @@ class SearchChainTest(unittest.TestCase):
             self.assertFalse(res.ok)
             self.assertIn("нет ключа", res.text)
 
+    def test_chosen_without_key_falls_back_to_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.make_ctx(tmp, caller=lambda url, headers, tool, args: mcp_result(EXA_TEXT))
+            res = web_search_tool().run(ctx, {"query": "python", "provider": "brave"})
+            self.assertTrue(res.ok)
+            self.assertIn("источник: Exa (MCP)", res.text)
+
+    def test_description_shows_what_is_ready(self):
+        """Модель видит в описании тула, где нет ключа, а сам ключ — нет."""
+        with tempfile.TemporaryDirectory() as tmp:
+            text = web_search_tool().spec(self.make_ctx(tmp)).description
+            self.assertIn("brave (нет ключа)", text)
+            self.assertIn("searxng (не задан web.searxng_url)", text)
+            self.assertIn("exa (бесплатно без ключа", text)
+            secrets = Secrets(Path(tmp) / "secrets.json")
+            secrets.set("search:brave", "ключ-из-сейфа")
+            text = web_search_tool().spec(self.make_ctx(tmp, secrets=secrets)).description
+            self.assertNotIn("brave (нет ключа)", text)
+            self.assertIn("Сейчас готовы:", text)
+            self.assertNotIn("ключ-из-сейфа", text)
+            off = self.make_ctx(tmp, **{"web.enabled": False})
+            self.assertIn("выключен", web_search_tool().spec(off).description)
+
     def test_native_appended_only_when_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = self.make_ctx(tmp, fetcher=lambda url: "<html></html>",

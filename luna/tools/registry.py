@@ -67,14 +67,23 @@ class Tool:
     # MCP: (сервер, сырое имя тула). Псевдоним в реестре бывает с хэшем
     # (_slug), а правила клетки пишутся по сырым именам — сверяем по нему.
     origin: tuple | None = None
+    # (ctx) -> str: описание по текущему состоянию (какие движки поиска
+    # готовы, где нет ключа), чтобы модель не звала то, чего нет.
+    describe: Callable | None = None
 
     def is_mutating(self, args: dict) -> bool:
         if self.mutating_for is not None:
             return bool(self.mutating_for(args or {}))
         return self.mutating
 
-    def spec(self) -> ToolSpec:
-        return ToolSpec(self.name, self.description, self.parameters)
+    def spec(self, ctx: "ToolContext | None" = None) -> ToolSpec:
+        text = self.description
+        if self.describe is not None and ctx is not None:
+            try:
+                text = self.describe(ctx) or text
+            except Exception:  # noqa: BLE001 — описание не роняет ход
+                text = self.description
+        return ToolSpec(self.name, text, self.parameters)
 
     def run(self, ctx: ToolContext, args: dict) -> ToolResult:
         try:

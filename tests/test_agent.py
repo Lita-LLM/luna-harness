@@ -169,9 +169,26 @@ class AgentTurnTest(AgentTestBase):
         steps = [{"tool_calls": [{"name": "read",
                                   "arguments": {"path": "нет" + str(i) + ".txt"},
                                   "intent": "шаг"}]} for i in range(5)]
+        # Итоговый шаг после лимита: текст остаётся, вызов тула — нет.
+        steps = steps[:2] + [{"text": "Успела два шага.",
+                              "tool_calls": [{"name": "read", "arguments": {"path": "нет9.txt"},
+                                              "intent": "ещё"}]}]
         agent = self.make_agent(steps, mode="auto")
         reason = agent.run_turn("много шагов")
         self.assertEqual(reason, "limit")
+        self.assertEqual(len(self.results()), 2)
+        self.assertEqual(agent._history[-1], {"role": "assistant", "content": "Успела два шага."})
+        nudges = [e for e in self.events if e["type"] == "harness.nudge"]
+        self.assertEqual([e["kind"] for e in nudges], ["limit"])
+
+    def test_zero_steps_is_unlimited(self):
+        self.settings.set("agent.max_steps", 0)
+        steps = [{"tool_calls": [{"name": "read",
+                                  "arguments": {"path": "нет" + str(i) + ".txt"},
+                                  "intent": "шаг"}]} for i in range(40)]
+        agent = self.make_agent(steps + [{"text": "Готово."}], mode="auto")
+        self.assertEqual(agent.run_turn("много шагов"), "end")
+        self.assertEqual(len(self.results()), 40)
 
     def test_queued_message_goes_next_step(self):
         agent = self.make_agent([

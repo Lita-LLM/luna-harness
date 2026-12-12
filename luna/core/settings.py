@@ -93,7 +93,7 @@ _f("model.price_in", "float", 0.0, "Цена главной модели за м
 _f("model.price_out", "float", 0.0, "Цена главной модели за миллион выходных токенов (0 — не считаем)")
 
 # Агент и Предохранитель (веха 1)
-_f("agent.max_steps", "int", 30, "Максимум шагов модели в одном ходе")
+_f("agent.max_steps", "int", 0, "Максимум шагов модели в одном ходе (0 — без потолка: остановит Esc и защита от повторов)")
 # Пульт с телефона: всё только для человека — агент не откроет себя наружу.
 _f("remote.port", "int", 28895, "Порт пульта с телефона (/pair); занят — возьмётся любой свободный",
    human_only=True)
@@ -147,7 +147,7 @@ _f("agents.max_depth", "int", 1, "Глубина поколений спутни
 _f("agents.session_budget_usd", "float", 5.0, "Общий кошелёк сессии на всех агентов-детей, USD (0 — без лимита, траты всё равно считаются)")
 _f("agents.max_children", "int", 8, "Сколько детей одновременно может держать один хозяин")
 _f("agents.assistant_role", "str", "fast", "Роль модели ассистентов по умолчанию (main/fast/guard/vision)")
-_f("agents.max_steps", "int", 0, "Шагов на ход ребёнка по умолчанию (0 — как у хозяина, agent.max_steps)")
+_f("agents.max_steps", "int", 30, "Шагов на ход ребёнка: дети работают без присмотра, потому потолок есть (0 — как у хозяина, agent.max_steps)")
 
 # Команды и тайлы (веха 2, ЗАДАЧА-16): статус-строка, детали ленты,
 # vim-режим ввода. Опись решений — docs/research/КОМАНДЫ.md.
@@ -336,7 +336,7 @@ _CAPABILITY_FLAGS = frozenset({"agents.enabled", "starfall.enabled", "web.enable
 
 # Потолки: проект может только опустить. True — 0 значит «без лимита».
 _UPPER_BOUNDS = {
-    "agent.max_steps": False, "agents.max_depth": False, "agents.max_children": False,
+    "agent.max_steps": True, "agents.max_depth": False, "agents.max_children": False,
     "agents.max_steps": False, "agents.session_budget_usd": True,
     "starfall.max_cells": False, "starfall.max_parallel": False,
     "starfall.budget_usd": True, "starfall.ttl_s": False, "starfall.max_attempts": False,

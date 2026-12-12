@@ -331,6 +331,46 @@ PROVIDERS = {
 
 DEFAULT_ORDER = "searxng,exa,parallel,duckduckgo,brave,tavily,perplexity"
 
+_KEYED = ("brave", "tavily", "perplexity")
+
+
+def _has_key(ctx, provider: str) -> bool:
+    """Есть ли ключ — по именам в сейфе, сами ключи не читаем."""
+    if ctx.secrets is None:
+        return False
+    try:
+        return ("search:" + provider) in ctx.secrets.names()
+    except Exception:  # noqa: BLE001 — нет сейфа — нет ключа
+        return False
+
+
+def readiness(ctx) -> tuple[list, list]:
+    """(готовые, недоступные) движки без сети — для описания тула.
+
+    Модель видит, что реально подключено: иначе она зовёт provider=brave
+    без ключа или ждёт свой SearXNG, которого нет.
+    """
+    ready, missing = [], []
+    for name in PROVIDERS:
+        if name == "searxng":
+            if setting(ctx, "web.searxng_url", ""):
+                ready.append(name)
+            else:
+                missing.append(name + " (не задан web.searxng_url)")
+        elif name in ("exa", "parallel"):
+            ready.append(name + (" (с ключом)" if _has_key(ctx, name)
+                                 else " (бесплатно без ключа, но с лимитом запросов)"))
+        elif name in _KEYED:
+            if _has_key(ctx, name):
+                ready.append(name)
+            else:
+                missing.append(name + " (нет ключа)")
+        elif name == "native":
+            ready.append("native (только если главная модель через OpenRouter)")
+        else:
+            ready.append(name)
+    return ready, missing
+
 
 def chain_search(ctx, query: str, only: str = ""):
     """(результаты, подпись источника, ошибки по пути, пропуски).
@@ -354,7 +394,9 @@ def chain_search(ctx, query: str, only: str = ""):
         if unknown:
             return [], "", [], ["не знаю провайдера: " + ", ".join(unknown) +
                                  ". Есть: " + ", ".join(PROVIDERS)]
-        order = chosen
+        # Выбранные — первыми; не вышло (нет ключа, пусто, упал) — дальше
+        # обычная цепочка: хоть что-то найти лучше, чем честно ничего.
+        order = chosen + [n for n in order if n not in chosen]
     for name in order:
         entry = PROVIDERS.get(name)
         if entry is None:

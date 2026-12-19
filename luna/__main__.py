@@ -66,8 +66,12 @@ USAGE = """Лунапарк — сессионный ИИ-агент.
                             new <имя> — создать свою из шаблона, edit <имя> — открыть в редакторе
   luna try prompt           показать собранный системный промпт для текущего каталога
   luna try compat           что видно из других агентов: инструкции, скиллы, слэш-команды
+  luna mcp                  пульт MCP: добавить, перенести из Codex/Claude, env, проверить (то же, что /mcp)
   luna mcp list             MCP-серверы из mcp.json: статус и число тулов
-  luna mcp add <имя> -- <команда …> | --url <адрес>   добавить MCP-сервер
+  luna mcp add <имя> [--env ИМЯ=знач] [--cwd папка] [--timeout сек] -- <команда …> | --url <адрес>
+  luna mcp env <имя> ИМЯ=знач …   переменные окружения (ключи — в сейф, в конфиге ссылка)
+  luna mcp import [имя …|--all]   перенести серверы из Codex, Claude Code, Claude Desktop, Cursor
+  luna mcp fix              починить mcp.json с одиночными «\\» в путях Windows
   luna mcp remove <имя>     удалить MCP-сервер
   luna mcp test <имя>       подключиться к MCP-серверу и перечислить его тулы
   luna pool key <имя>       ключ адреса пула роя скрытым вводом в сейф (pool:<имя>)
@@ -552,6 +556,10 @@ def main(argv: list[str] | None = None) -> int:
                              "именем pool:<имя>; в профиле ячейки адрес "
                              "ссылается на него полем secret.")
         if cmd == "mcp":
+            if not rest:
+                from .ui.app import run_fullscreen
+
+                return run_fullscreen(_T0, open_pult="mcp")
             from .mcp.cli import run_mcp
 
             return run_mcp(rest)

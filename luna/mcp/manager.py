@@ -87,11 +87,38 @@ class ServerConfig:
 # --- разбор конфигов ---------------------------------------------------------
 
 
-def _timeout(raw) -> float:
+def _timeout(raw, compat: bool = True) -> float:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
         value = float(raw)
-        return value / 1000.0 if value >= 1000 else value
+        # В лунных файлах всегда секунды: долгим серверам (агенты-помощники)
+        # нужны и 960, и 1200 с, а 1200 «миллисекундами» — это 1,2 с.
+        return value / 1000.0 if compat and value >= 1000 else value
     return DEFAULT_TIMEOUT
+
+
+# Метка «прочитан с поправкой»: пульт MCP по ней предлагает починить файл.
+REPAIRED_NOTE = "одиночные \\ в путях"
+
+
+def _double_lone_backslashes(text: str) -> str:
+    # Пары читаются слева направо: «\\» и «\"» остаются, а «\U», «\n» в путях
+    # вроде C:\Users\nikit становятся буквальной косой чертой.
+    return re.sub(r'\\(.)', lambda m: m.group(0) if m.group(1) in '\\"' else "\\\\" + m.group(1),
+                  text, flags=re.S)
+
+
+def loads_lenient(text: str) -> tuple:
+    """(данные, поправлен ли разбор). Строгий JSON; не вышел из-за «\\» —
+    второй заход, где одиночная косая — часть пути Windows, а не escape."""
+    try:
+        return json.loads(text), False
+    except ValueError as exc:
+        if "escape" not in str(exc).lower():
+            raise
+        try:
+            return json.loads(_double_lone_backslashes(text)), True
+        except ValueError:
+            raise exc from None
 
 
 def _str_map(raw, problems: list, label: str) -> dict:
@@ -104,13 +131,14 @@ def _str_map(raw, problems: list, label: str) -> dict:
     return dict(raw)
 
 
-def _from_entry(name: str, entry, source: str, problems: list, *, opencode: bool = False) -> ServerConfig | None:
+def _from_entry(name: str, entry, source: str, problems: list, *, opencode: bool = False,
+                compat: bool = True) -> ServerConfig | None:
     if not isinstance(entry, dict):
         problems.append(source + ": сервер " + name + " — не объект, пропущен")
         return None
     cfg = ServerConfig(name=name, source=source)
     cfg.enabled = entry.get("enabled", True) is not False
-    cfg.timeout = _timeout(entry.get("timeout"))
+    cfg.timeout = _timeout(entry.get("timeout"), compat)
     kind = str(entry.get("type") or "").lower()
     env = entry.get("environment") if opencode else entry.get("env")
     cfg.env = _str_map(env, problems, source + ": " + name)
@@ -149,14 +177,17 @@ def _from_entry(name: str, entry, source: str, problems: list, *, opencode: bool
     return cfg
 
 
-def _load_json(path: Path, problems: list) -> dict | None:
+def _load_json(path: Path, problems: list, label: str = "") -> dict | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data, repaired = loads_lenient(path.read_text(encoding="utf-8"))
     except OSError:
         return None
     except ValueError as exc:
         problems.append(str(path) + ": не JSON (" + str(exc)[:120] + ")")
         return None
+    if repaired:
+        problems.append((label or str(path)) + ": " + REPAIRED_NOTE + " — прочитан как есть; "
+                        "починить: luna mcp fix или /mcp")
     return data if isinstance(data, dict) else None
 
 
@@ -222,9 +253,10 @@ def load_configs(cwd, home, project_configs: bool = True, global_config=None,
     for path, label, is_opencode in _sources(cwd, home, project_configs, global_config):
         if not path.exists():
             continue
-        data = _load_json(path, problems)
+        data = _load_json(path, problems, label)
         if data is None:
             continue
+        compat = is_opencode or label == ".mcp.json"
         entries = (data.get("mcp") if is_opencode else data.get("mcpServers"))
         if entries is None and not is_opencode:
             entries = data.get("servers") if isinstance(data.get("servers"), dict) else None
@@ -236,7 +268,8 @@ def load_configs(cwd, home, project_configs: bool = True, global_config=None,
         for name, entry in entries.items():
             if only_servers is not None and str(name) not in only_servers:
                 continue
-            cfg = _from_entry(str(name), entry, label, problems, opencode=is_opencode)
+            cfg = _from_entry(str(name), entry, label, problems, opencode=is_opencode,
+                              compat=compat)
             if cfg is not None:
                 servers[cfg.name] = cfg
     return servers, problems

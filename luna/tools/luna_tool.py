@@ -133,7 +133,8 @@ def _paths(ctx, args) -> ToolResult:
                        ("checkpoints", "снимки файлов для отката")):
         path = home / name
         lines.append(what.capitalize() + ": " + str(path) + ("" if path.exists() else " (пока нет)"))
-    lines.append("MCP-серверы: " + str(home / "mcp.json") + ", а также .mcp.json и .luna/mcp.json проекта")
+    lines.append("MCP-серверы: " + str(home / "mcp.json") + ", а также .mcp.json и .luna/mcp.json проекта"
+                 " (человек правит их в /mcp или luna mcp: добавить, перенести из Codex/Claude, env)")
     return _ok("\n".join(lines))
 
 

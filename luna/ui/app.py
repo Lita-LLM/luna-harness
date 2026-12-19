@@ -175,7 +175,7 @@ class MiniApp:
 
 
 def run_fullscreen(started_at: float, continue_last: bool = False,
-                   resume: str | None = None, open_pult: bool = False,
+                   resume: str | None = None, open_pult: bool | str = False,
                    newmoon: bool = False) -> int:
     """Полноэкранный режим: с вехи 1 минимальный экран заменён чатом.
 

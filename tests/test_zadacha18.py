@@ -618,9 +618,10 @@ class McpToggleReloadTest(unittest.TestCase):
             {"mcpServers": {"srv": {"command": "echo", "enabled": True}}}),
             encoding="utf-8")
         app = make_app(data=data)
-        item = next(i for i in app._mcp_items() if i.key == "srv")
+        app.open_mcp_picker()
+        item = next(i for i in app.picker.items if i.key == "s:srv")
         before = registry._MCP_GENERATION
-        app._mcp_toggle(item)
+        app._route_picker_action(("action", "toggle", item))
         self.assertGreater(registry._MCP_GENERATION, before)
         saved = json.loads((data.root / "mcp.json").read_text(encoding="utf-8"))
         self.assertFalse(saved["mcpServers"]["srv"]["enabled"])

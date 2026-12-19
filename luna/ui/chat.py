@@ -117,7 +117,7 @@ COMMANDS = [
     ("panel", "панель по имени: /panel <имя>"),
     ("layout", "раскладки панелей: /layout save|load|list <имя>"),
     ("todo", "панель «План»"),
-    ("mcp", "MCP-серверы: выбиралка статуса и включения"),
+    ("mcp", "MCP-серверы: добавить, перенести из Codex/Claude, env, проверить"),
     ("agents", "экипаж: главный агент, спутники и ассистенты"),
     ("cells", "профили ячеек роя: выбиралка, Enter — карточка, e — правка в редакторе"),
     ("theme", "тема оформления: палитры luna, amoled, contrast, mono, light и свои из LUNA_HOME/themes"),
@@ -582,6 +582,7 @@ class ChatApp:
         self.picker: Picker | None = None
         self._picker_kind = ""
         self._pult = None  # пульт ИИ (ui/pult.py) — создаётся первым /pult
+        self._mcp_pult = None  # пульт MCP (ui/mcp_pult.py) — первым /mcp
         self.remote = None  # пульт с телефона (luna/remote) — создаётся первым /pair
         self._tunnel_ask_until = 0.0  # повтор /pair до этого момента — согласие на установку
         self._profiles = None  # профили моделей (ui/profiles_ui.py) — первым /profile
@@ -1905,35 +1906,13 @@ class ChatApp:
 
         threading.Thread(target=fetch, daemon=True).start()
 
-    def _mcp_items(self) -> list:
-        from .panels.mcp import load_servers
-
-        try:
-            servers, problems = load_servers(self)
-        except Exception as exc:  # noqa: BLE001 — битый конфиг не роняет экран
-            return [PickerItem(key="", title="Не вышло прочитать конфиги",
-                               detail=str(exc))]
-        items = []
-        for problem in problems:
-            items.append(PickerItem(key="", title="! " + problem))
-        for name in sorted(servers):
-            cfg = servers[name]
-            detail = cfg.transport + " · " + (cfg.source or "?") + " · " \
-                + ("включён" if cfg.enabled else "выключен")
-            items.append(PickerItem(key=name, title=name, detail=detail,
-                                    mark="→" if cfg.enabled else "",
-                                    payload=cfg))
-        if not items:
-            items.append(PickerItem(key="", title="MCP-серверы не настроены",
-                                    detail="luna mcp add — добавить"))
-        return items
-
     def open_mcp_picker(self) -> None:
-        """/mcp: серверы выбиралкой: Enter — панель, t — вкл/выкл в конфиге."""
-        self._open_picker("mcp", "MCP-серверы", self._mcp_items(),
-                          hint="Enter — панель MCP · t — включить/выключить "
-                               "(лунные конфиги) · Esc — закрыть",
-                          extra={"t": "toggle"}, preview_lines=0)
+        """/mcp: пульт MCP — серверы, добавить, перенести из Codex/Claude, env, проверка."""
+        from .mcp_pult import McpPult
+
+        if self._mcp_pult is None:
+            self._mcp_pult = McpPult(self)
+        self._mcp_pult.open()
 
     def open_agents_picker(self) -> None:
         """/agents: главный агент и экипаж (ЗАДАЧА-11) — Enter открывает «Экипаж»."""
@@ -2070,10 +2049,6 @@ class ChatApp:
                 else:
                     self.picker = None
                     self._set_role_model(role, "" if item.key == "__inherit__" else item.key)
-            elif kind == "mcp":
-                self.picker = None
-                if item.key:
-                    self.toggle_panel("mcp")
             elif kind == "agents":
                 self.picker = None
                 if item.key != "main" and "crew" not in self.layout:
@@ -2107,11 +2082,6 @@ class ChatApp:
                 self.send_command({"type": "rewind", "turn": int(item.key),
                                    "scope": "both"})
             return
-        if action[0] == "action" and kind == "mcp" and action[1] == "toggle":
-            item = action[2]
-            if item is not None and item.key:
-                self._mcp_toggle(item)
-            return
         if action[0] == "action" and kind == "cells" and action[1] == "edit":
             item = action[2]
             if item is not None and item.key:
@@ -2134,47 +2104,6 @@ class ChatApp:
                 self.picker = None
                 if text:
                     self._add_dir(text)
-
-    def _mcp_toggle(self, item) -> None:
-        """Вкл/выкл MCP-сервера правкой его лунного конфига (enabled).
-
-        Чужие форматы не трогаем молча: opencode.json может быть JSONC с
-        комментариями — перезапись стёрла бы их; там честно отказываем.
-        После правки — request_mcp_reload(): реестр сбрасывает серверы, и
-        при следующем обращении тулов они перечитают конфиги и
-        перезапустятся на лету (ЗАДАЧА-18).
-        """
-        cfg = item.payload
-        label = getattr(cfg, "source", "") or ""
-        targets = {
-            "LUNA_HOME/mcp.json": (self._data_dir().root / "mcp.json", "mcpServers"),
-            ".mcp.json": (Path(self.cwd) / ".mcp.json", "mcpServers"),
-            ".luna/mcp.json": (Path(self.cwd) / ".luna" / "mcp.json", "mcpServers"),
-        }
-        if label not in targets:
-            self._add(Entry("notice", text="Сервер из " + (label or "чужого конфига")
-                                           + " отсюда не переключаю: поправь enabled вручную."))
-            return
-        path, section = targets[label]
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            entry = data[section][item.key]
-            entry["enabled"] = not bool(cfg.enabled)
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                            encoding="utf-8")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            self._add(Entry("error", text="Не вышло переключить " + item.key
-                                          + ": " + str(exc)))
-            return
-        from ..tools.registry import request_mcp_reload
-
-        request_mcp_reload()
-        state = "выключен" if cfg.enabled else "включён"
-        self._add(Entry("notice", text="MCP-сервер " + item.key + " " + state
-                                       + " в " + label + " — сервер "
-                                       "перезапустится при следующем вызове тулов."))
-        if self.picker is not None:
-            self.picker.set_items(self._mcp_items())
 
     def _add_dir(self, text: str) -> None:
         """/add-dir: каталог для @-подсказок этой сессии."""
@@ -2238,6 +2167,10 @@ class ChatApp:
         if self._picker_kind == "profiles" and self._profiles is not None:
             self._profiles.on_action(action)
             return
+        if self._picker_kind == "mcpult" and self._mcp_pult is not None:
+            # Пульт MCP тоже ведёт экраны сам: Esc — шаг назад.
+            self._mcp_pult.on_action(action)
+            return
         if kind == "close":
             self.picker = None
             if self.journal is None and self._want_journal:
@@ -2251,7 +2184,7 @@ class ChatApp:
             self._sessions_picker_action(action)
         elif self._picker_kind == "manners":
             self._manners_picker_action(action)
-        elif self._picker_kind in ("panels", "help", "models", "mcp", "agents",
+        elif self._picker_kind in ("panels", "help", "models", "agents",
                                    "theme", "history", "rewind", "adddir", "cells",
                                    "effort", "mode", "send", "thinking", "modelpick"):
             self._extra_picker_action(action)
@@ -6415,7 +6348,7 @@ HANDOFF = None         # последний снимок сессии (ui/update
 
 def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool = True,
              continue_last: bool = False, resume: str | None = None,
-             open_pult: bool = False, newmoon: bool = False,
+             open_pult: bool | str = False, newmoon: bool = False,
              handoff: dict | None = None, connect=None) -> int:
     """Полноэкранный чат: терминал, цикл ввода, источник событий.
 
@@ -6541,6 +6474,8 @@ def run_chat(started_at: float = 0.0, *, splash_first: bool = False, fake: bool 
                 # luna setup и первый запуск без модели — сразу в пульт ИИ.
                 if handoff:
                     pass
+                elif open_pult == "mcp":
+                    app.open_mcp_picker()  # luna mcp без аргументов
                 elif open_pult or (not fake and not settings.get("model.main")):
                     app.open_pult()
                 elif _nm.active():

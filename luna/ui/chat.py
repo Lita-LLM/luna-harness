@@ -257,7 +257,7 @@ HELP_TEXT = """Команды и клавиши Луны
 Выбиралки: печатать — поиск · ↑↓ — выбор · Enter — действие · Esc — закрыть · мышь: клик выбирает, колесо крутит, наведение подсвечивает
 /panels — все тайлы выбиралкой: пробел открывает/закрывает панель сразу, список не закрывается · Alt+M/L/B/F/N — Луна, Лимиты, Обратная сторона, Файлы, Ниблер · Alt+C/G/P/T — Контекст, Git, Процессы, Дерево
 Команды не зависят от раскладки (ui.layout_fix): /панель = /panel, а .зфтуд в ЙЦУКЕН — тоже /panel; аргументы и Ctrl/Alt-клавиши понимаются в любой раскладке
-Ctrl+R — поиск по истории ввода · Ctrl+B — идущую команду bash в фон (ход дальше, по концу — пометка) · Ctrl+L — перерисовать экран · Ctrl+V — вставить (картинка — по пути к файлу из буфера) · Ctrl+G — промпт во внешнем редакторе · ? на пустом вводе — эта справка
+Ctrl+R — поиск по истории ввода · Ctrl+B — идущую команду bash в фон (ход дальше, по концу — пометка) · Ctrl+L — перерисовать экран · Ctrl+V — вставить текст · Alt+V — картинку из буфера (скриншот, скопированный файл); перетащенный файл картинки тоже ляжет вложением · Ctrl+G — промпт во внешнем редакторе · ? на пустом вводе — эта справка
 Правка как в readline: Ctrl+A/E — начало/конец строки · Ctrl+U/K — вырезать до начала/конца строки · Ctrl+W — путь/слово до пробела назад · Ctrl+Backspace / Alt+Backspace — слово назад · Ctrl+Delete / Alt+D — слово вперёд · Ctrl+Y — вернуть вырезанное, Alt+Y следом — по кольцу дальше · Ctrl+←/→ — по словам (до знаков препинания) · Alt+←/→ — по словам до пробела · Ctrl+P/N — история назад/вперёд · Ctrl+_ (Ctrl+Shift+-) — отмена правки ввода · Ctrl+Z — свернуть в фон (Unix; fg — вернуться)
 Esc Esc на пустом вводе — откат к ходу выбиралкой, с текстом — убрать набросок в историю (↑ вернёт; Ctrl+C тоже не теряет) · Esc во время хода — прервать ход одним нажатием · Ctrl+C во время хода — прервать; без хода — очистить ввод, второй подряд за секунду — выход
 Отправка во время хода (chat.send_mode, видна в строке состояния): inject — вставка в ход · queue — очередь · interrupt — прервать и отправить · Alt+S — сменить режим по кругу · /send — выбиралка · Alt+Enter — разово прервать и отправить · ↑ на пустом поле — вернуть сообщение из очереди
@@ -692,6 +692,7 @@ class ChatApp:
         self._stash: tuple | None = None  # (текст, курсор) заначки Ctrl+S
         self._guard_replace = False      # Предохранитель: «нет, и вот что вместо»
         self._pastes: dict = {}          # «[вставлено N строк]» → полный текст
+        self._images: dict = {}          # «[картинка N: имя]» → {"ref", "name"}
         self._send_hint_shown = False    # подсказка о режиме отправки — раз за сессию
         self._saved_places: dict = {}    # панель → (индекс, вес) из памяти раскладки
         self._saved_cols = 0             # ширина терминала при сохранении раскладки
@@ -930,6 +931,9 @@ class ChatApp:
         # mode.set восстановится событием mode.changed из того же журнала
 
     def send_command(self, cmd: dict) -> None:
+        wire = cmd
+        if cmd.get("type") == "user.message" and cmd.get("attachments"):
+            cmd, wire = self._settle_attachments(cmd)
         if self.journal is not None:
             self.journal.append_command(cmd)
         elif not self._restoring and cmd.get("type") != "ui.key":
@@ -940,9 +944,57 @@ class ChatApp:
             self.sent_commands.append(dict(cmd))
         handler = getattr(self.source, "handle_command", None)
         if callable(handler):
-            handler(cmd)
+            handler(wire)
         self.bus.publish({"type": "agent.command", "command": dict(cmd)})
         self.poll_source()
+
+    _REMOTE_IMAGE_MAX = 10 * 1024 * 1024  # кадр канала — 16 МБ, base64 толще на треть
+
+    def _settle_attachments(self, cmd: dict) -> tuple:
+        """Вложения-картинки → (команда для журнала и зеркала, команда источнику).
+
+        В журнал — только ссылки на файлы. Картинку, пришедшую байтами (от
+        клиента), хост сперва кладёт файлом. Клиент, наоборот, шлёт хосту
+        байты: его путей хост не видит.
+        """
+        import base64
+
+        from ..core import images
+
+        remote = bool(getattr(self.source, "is_remote", False))
+        light: list = []
+        wire: list = []
+        for item in cmd.get("attachments") or []:
+            if isinstance(item, str):
+                light.append(item)
+                if not remote:
+                    wire.append(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")[:120]
+            try:
+                if item.get("data"):
+                    raw = base64.b64decode(str(item["data"]))
+                    kind = images.sniff(raw[:16])
+                    if kind is None:
+                        raise images.ImageError("это не картинка")
+                    item = {"ref": str(images.save(raw, kind))}
+                ref = str(item.get("ref") or "")
+                if not ref:
+                    continue
+                if remote:
+                    raw = Path(ref).read_bytes()
+                    if len(raw) > self._REMOTE_IMAGE_MAX:
+                        raise images.ImageError("больше 10 МБ — хосту по каналу не отправить")
+                    wire.append({"data": base64.b64encode(raw).decode("ascii"), "name": name})
+                    light.append({"name": name})
+                else:
+                    wire.append({"ref": ref, "name": name})
+                    light.append({"ref": ref, "name": name})
+            except (OSError, ValueError, images.ImageError) as exc:
+                self._add(Entry("notice", text="Картинка " + name + " не ушла: " + str(exc)))
+        return dict(cmd, attachments=light), dict(cmd, attachments=wire)
 
     # --- сессии: память, переключение, новая (ЗАДАЧА-10) -------------------------
 
@@ -1650,7 +1702,14 @@ class ChatApp:
             elif kind == "ui.key":
                 self._remote_ui_key(cmd.get("key"))
             elif kind in ("user.message", "shell"):
-                if str(cmd.get("text") or cmd.get("command") or "").strip():
+                if kind == "user.message":
+                    # От клиента — только байты картинок: пути хоста ему не
+                    # раздаём и чужим путям не верим.
+                    cmd["attachments"] = [
+                        {"data": a["data"], "name": str(a.get("name") or "")[:120]}
+                        for a in cmd.get("attachments") or []
+                        if isinstance(a, dict) and isinstance(a.get("data"), str)]
+                if str(cmd.get("text") or cmd.get("command") or "").strip() or cmd.get("attachments"):
                     self._restore_command(cmd)  # видимый эффект на экране хоста
                     self.send_command(cmd)
             else:
@@ -2649,6 +2708,12 @@ class ChatApp:
             out = str(ev.get("output", ""))
             if out and out not in entry.output:
                 entry.output += out
+        elif kind == "user.images":
+            from ..core import images as _images
+
+            shown = [_images.label(p) for p in ev.get("images") or [] if isinstance(p, dict)]
+            if shown:
+                self._add(Entry("notice", text="Модели ушли картинки: " + "; ".join(shown)))
         elif kind == "guard.ask":
             entry = Entry("guard", name=str(ev.get("tool", "")),
                           intent=str(ev.get("intent", "")),
@@ -2809,8 +2874,9 @@ class ChatApp:
             self._nm_stash = (text, display, delivery)
             self.open_newmoon_confirm()
             return
-        attachments = [tok[1:] for tok in text.split()
-                       if tok.startswith("@") and len(tok) > 1]
+        attachments: list = [self._images.pop(ph) for ph in list(self._images) if ph in text]
+        attachments += [tok[1:] for tok in text.split()
+                        if tok.startswith("@") and len(tok) > 1]
         inject = self.busy and (delivery or "inject") == "inject"
         self._add(Entry("user", text=text if display is None else display,
                         turn=-1 if inject else 0))
@@ -3935,6 +4001,9 @@ class ChatApp:
         if key.label == "ctrl+v":
             self._paste_clipboard()
             return
+        if key.label == "alt+v":
+            self._paste_image()
+            return
         if key.name == "f6":
             if self.layout.leaves():
                 self.panel_focus = True
@@ -4263,19 +4332,62 @@ class ChatApp:
         stripped = text.strip()
         if stripped and "\n" not in stripped and len(stripped) < 1024:
             path = Path(stripped.strip('"'))
-            if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif",
-                                       ".webp", ".bmp") and _is_file(path):
-                self.editor.insert("@" + stripped.strip('"') + " ")
-                self._add(Entry("notice", text="Картинка из буфера вложена "
-                                               "файлом: " + str(path)))
+            if _image_file(path):
+                self._attach_paths([path])
                 return
         if text:
             self._insert_paste(text)
             self._update_completions()
             return
-        self._add(Entry("notice", text="Буфер пуст или недоступен; картинку "
-                                       "терминал напрямую не передаёт — "
-                                       "вставьте путь к файлу картинки."))
+        self._paste_image()  # текста нет — может, в буфере картинка
+
+    def _paste_image(self) -> None:
+        """Alt+V: картинка из буфера ОС (терминал её не передаёт) или
+        скопированные в проводнике файлы."""
+        from ..core import images
+        from . import clipimage
+
+        try:
+            got = clipimage.grab()
+        except images.ImageError as exc:
+            self._add(Entry("notice", text=str(exc)))
+            return
+        if got is None:
+            self._add(Entry("notice", text="В буфере нет картинки. Скопируйте скриншот "
+                                           "(Win+Shift+S, PrintScreen) или файл и нажмите Alt+V; "
+                                           "файл можно и просто перетащить в окно."))
+            return
+        kind, payload = got
+        if kind == "files":
+            if not self._attach_paths(payload):
+                self._add(Entry("notice", text="Скопированных файлов уже нет на месте."))
+            return
+        try:
+            path = images.save(payload, images.sniff(payload[:16]) or "image/png")
+        except OSError as exc:
+            self._add(Entry("notice", text="Картинку из буфера не сохранить: " + str(exc)))
+            return
+        self._attach_image({"ref": str(path)}, "буфер-" + time.strftime("%H%M%S") + path.suffix)
+
+    def _attach_image(self, source: dict, name: str) -> None:
+        """Плашка «[картинка N: имя]» в поле ввода; сама картинка уйдёт
+        вложением, если плашка доживёт до отправки."""
+        n = 1
+        while any(k.startswith("[картинка " + str(n) + ":") for k in self._images):
+            n += 1
+        placeholder = "[картинка " + str(n) + ": " + name + "]"
+        self._images[placeholder] = dict(source, name=name)
+        self.editor.insert(placeholder + " ")
+
+    def _attach_paths(self, paths) -> bool:
+        """Файлы (перетащили, скопировали): картинки — плашками, прочее — @путём."""
+        files = [Path(str(p)).expanduser() for p in paths if _is_file(str(p))]
+        for path in files:
+            if _image_file(path):
+                self._attach_image({"ref": str(path)}, path.name)
+            else:
+                self.editor.insert("@" + str(path) + " ")
+        return bool(files)
 
     def _guard_key(self, key: Key, entry: Entry) -> None:
         if self._guard_replace:
@@ -4437,7 +4549,13 @@ class ChatApp:
 
                 candidate = unquote(urlparse(candidate).path)
             if _is_file(candidate):
-                self.editor.insert("@" + str(Path(candidate).expanduser()) + " ")
+                self._attach_paths([candidate])
+                return
+            # Несколько файлов разом: терминал вставляет пути через пробел,
+            # с пробелами внутри — в кавычках.
+            dropped = _dropped_paths(text.strip())
+            if len(dropped) > 1:
+                self._attach_paths(dropped)
                 return
         lines = text.count("\n") + 1 if text else 0
         threshold = int(self.settings.get("ui.paste_collapse_lines") or 0)
@@ -6255,6 +6373,34 @@ def _size_label(chars: int) -> str:
     if chars >= 10_000:
         return str(chars // 1000) + " тыс. символов"
     return str(chars) + " символов"
+
+
+def _image_file(path) -> bool:
+    """Картинка ли файл: по расширению, а без него — по первым байтам."""
+    from ..core import images
+
+    if not _is_file(path):
+        return False
+    if images.looks_like_image_path(path):
+        return True
+    try:
+        with open(Path(path).expanduser(), "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    return images.sniff(head) is not None
+
+
+def _dropped_paths(text: str) -> list:
+    """Пути нескольких перетащенных файлов; не все пути — файлы → []."""
+    import shlex
+
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        return []
+    paths = [t.strip('"').strip("'") for t in tokens if t.strip('"').strip("'")]
+    return paths if paths and all(_is_file(p) for p in paths) else []
 
 
 def _clipboard_text() -> str:

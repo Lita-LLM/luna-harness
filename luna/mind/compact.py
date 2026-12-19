@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 
+from ..core.images import CONTEXT_CHARS, is_image
+
 # Промпт сводки — данные: переопределяется настройкой compact.prompt.
 # Транскрипт ходов дописывается после промпта одной строкой-разделителем.
 DEFAULT_SUMMARY_PROMPT = """Ты сжимаешь начало разговора агента Луны с человеком: эти ходы уберут из контекста, и дальше агент будет помнить их только по твоей сводке.
@@ -77,7 +79,11 @@ def message_chars(message: dict) -> int:
     if isinstance(content, str):
         total += len(content)
     elif isinstance(content, list):
-        total += len(json.dumps(content, ensure_ascii=False, default=str))
+        # base64 картинки в разы длиннее того, что она стоит модели.
+        for part in content:
+            total += CONTEXT_CHARS if is_image(part) else len(
+                json.dumps(part, ensure_ascii=False, default=str))
+    total += len(message.get("images") or []) * CONTEXT_CHARS
     for call in message.get("tool_calls") or []:
         total += len(json.dumps(call, ensure_ascii=False, default=str))
     return total

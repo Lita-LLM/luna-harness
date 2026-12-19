@@ -62,6 +62,49 @@ def _parts_text(content) -> str:
     return ""
 
 
+def _sendable(part) -> bool:
+    """Картинка с байтами; без base64 (снимок журнала) слать нечего."""
+    return isinstance(part, dict) and part.get("type") == "image" and bool(part.get("data"))
+
+
+def _image_note(part: dict) -> str:
+    bits = [str(part.get("name") or "картинка")]
+    if part.get("width") and part.get("height"):
+        bits.append(str(part["width"]) + "×" + str(part["height"]))
+    return " · ".join(bits)
+
+
+def _lift_tool_images(messages: list[dict]) -> list[dict]:
+    """Картинки результатов тулов — отдельным сообщением user после серии
+    ответов тулов: OpenAI-совместимые не принимают картинку в tool-сообщении,
+    Gemini — только с третьей версии. Серию tool-сообщений рвать нельзя."""
+    out: list[dict] = []
+    pending: list = []
+
+    def flush() -> None:
+        if not pending:
+            return
+        parts: list[dict] = [{"type": "text", "text": "Картинки из результатов инструментов выше:"}]
+        for name, part in pending:
+            parts.append({"type": "text", "text": (name + ": " if name else "") + _image_note(part)})
+            parts.append(part)
+        out.append({"role": "user", "content": parts})
+        pending.clear()
+
+    for m in messages:
+        if m.get("role") != "tool":
+            flush()
+            out.append(m)
+            continue
+        images = [p for p in m.get("images") or [] if _sendable(p)]
+        if images:
+            m = {k: v for k, v in m.items() if k != "images"}
+            pending.extend((str(m.get("name") or ""), p) for p in images)
+        out.append(m)
+    flush()
+    return out
+
+
 # ---------- OpenAI-совместимые ----------
 
 class OpenAIAdapter:
@@ -84,7 +127,7 @@ class OpenAIAdapter:
 
     def _convert(self, messages: list[dict]) -> list[dict]:
         out = []
-        for m in messages:
+        for m in _lift_tool_images(messages):
             role = m.get("role", "user")
             item: dict = {"role": role}
             content = m.get("content", "")
@@ -95,7 +138,7 @@ class OpenAIAdapter:
                         continue
                     if p.get("type") == "text":
                         parts.append({"type": "text", "text": p.get("text", "")})
-                    elif p.get("type") == "image":
+                    elif _sendable(p):
                         mt = p.get("media_type", "image/png")
                         url = "data:" + mt + ";base64," + p.get("data", "")
                         parts.append({"type": "image_url", "image_url": {"url": url}})
@@ -221,8 +264,17 @@ class AnthropicAdapter:
                 system_parts.append(_parts_text(m.get("content", "")))
                 continue
             if role == "tool":
+                text = _parts_text(m.get("content", ""))
+                images = [p for p in m.get("images") or [] if _sendable(p)]
+                content: object = text
+                if images:
+                    # Anthropic принимает картинку прямо в ответе тула.
+                    content = ([{"type": "text", "text": text}] if text else []) + [
+                        {"type": "image", "source": {"type": "base64",
+                                                     "media_type": p.get("media_type", "image/png"),
+                                                     "data": p["data"]}} for p in images]
                 block = {"type": "tool_result", "tool_use_id": m.get("tool_call_id", ""),
-                         "content": _parts_text(m.get("content", ""))}
+                         "content": content}
                 out.append({"role": "user", "content": [block]})
                 continue
             blocks: list[dict] = []
@@ -233,7 +285,7 @@ class AnthropicAdapter:
                         continue
                     if p.get("type") == "text" and p.get("text"):
                         blocks.append({"type": "text", "text": p["text"]})
-                    elif p.get("type") == "image":
+                    elif _sendable(p):
                         blocks.append({"type": "image", "source": {
                             "type": "base64",
                             "media_type": p.get("media_type", "image/png"),
@@ -358,7 +410,7 @@ class GeminiAdapter:
     def _convert(self, messages: list[dict]) -> tuple[str, list[dict]]:
         system_parts: list[str] = []
         out: list[dict] = []
-        for m in messages:
+        for m in _lift_tool_images(messages):
             role = m.get("role", "user")
             if role == "system":
                 system_parts.append(_parts_text(m.get("content", "")))
@@ -376,7 +428,7 @@ class GeminiAdapter:
                         continue
                     if p.get("type") == "text" and p.get("text"):
                         parts.append({"text": p["text"]})
-                    elif p.get("type") == "image":
+                    elif _sendable(p):
                         parts.append({"inlineData": {
                             "mimeType": p.get("media_type", "image/png"),
                             "data": p.get("data", "")}})

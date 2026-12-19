@@ -27,3 +27,29 @@ def is_context_overflow(exc: BaseException) -> bool:
         body = exc.body.lower()
         return "context length" in body or "maximum context" in body or "too many tokens" in body
     return False
+
+
+# Слова, по которым отказ провайдера похож на «картинки не принимаю»
+# (модель без зрения, неподдержанный тип части, слишком большая картинка).
+_IMAGE_WORDS = ("image", "vision", "multimodal", "multi-modal", "modalit", "inline_data",
+                "inlinedata", "content part", "картин")
+_BLIND_WORDS = ("not support", "unsupported", "does not accept", "doesn't support",
+                "not enabled", "no vision", "only text", "text-only", "unknown variant",
+                "unknown field", "invalid type", "expected a string", "must be a string",
+                "не поддерж")
+
+
+def is_image_refusal(exc: BaseException) -> bool:
+    """Отказ из-за картинки в запросе (4xx с упоминанием картинок)."""
+    if isinstance(exc, HttpError) and 400 <= exc.http_status < 500 and exc.http_status != 429:
+        body = (exc.body or "").lower()
+        return any(word in body for word in _IMAGE_WORDS)
+    return False
+
+
+def is_blind_model(exc: BaseException) -> bool:
+    """Отказ похож именно на «модель картинок не видит», а не на размер."""
+    if not is_image_refusal(exc):
+        return False
+    body = (exc.body or "").lower()
+    return any(word in body for word in _BLIND_WORDS)

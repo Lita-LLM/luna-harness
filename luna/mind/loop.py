@@ -16,6 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
+from ..core import images
 from ..core.secrets import redact, redact_obj
 from ..guard.policy import Guard, denied_text
 from ..tools.registry import WRITE_TOOLS, ToolContext, build_registry, truncate_output
@@ -107,6 +108,7 @@ class Agent:
         self.ctx.checkpoint = self._checkpoints
         # Пересказ рассуждений быстрой ролью (ЗАДАЧА-19): отдельный поток,
         # основной стрим не задерживает; выключен настройкой ui.thinking.
+        self._vision = None  # зрение главной модели (mind/vision.py), лениво
         self._summarizer = ThinkingSummarizer(
             settings=settings, router=router, publish=self.publish,
             usage=self._summary_usage)
@@ -214,8 +216,7 @@ class Agent:
         messages = list(self._history)
         messages.append({"role": "user", "content": question})
         try:
-            result = self.router.chat(messages, None, ref=self.model_ref,
-                                      on_event=None)
+            result = self._model_chat(messages, None, on_event=None)
         except Exception as exc:  # noqa: BLE001 — вопрос в сторону не роняет сессию
             self.publish({"type": "btw.answer",
                           "text": "Не вышло спросить модель: " + str(exc)})
@@ -487,7 +488,8 @@ class Agent:
     def _state_snapshot(self) -> dict:
         """История без системного промпта, номер хода и отметки ходов."""
         offset = 1 if self._history and self._history[0].get("role") == "system" else 0
-        return {"history": [dict(m) for m in self._history[offset:]],
+        # base64 картинок в журнал не пишем: в снимке только их файлы.
+        return {"history": images.strip_history(self._history[offset:]),
                 "turn": self._turn,
                 "marks": [[t, i - offset] for t, i in self._turn_marks if i >= offset]}
 
@@ -498,7 +500,7 @@ class Agent:
         системного промпта, его _ensure_system_prompt вставит первым.
         Счётчик ходов продолжается с числа реплик пользователя.
         """
-        self._history = [dict(m) for m in messages]
+        self._history = images.hydrate_history([dict(m) for m in messages])
         if marks is None:
             marks, n = [], 0
             for i, m in enumerate(self._history):
@@ -607,14 +609,12 @@ class Agent:
             except Exception:  # noqa: BLE001 — пересборка не должна ронять ход: едем на старом промпте
                 pass
         self.publish({"type": "turn.start", "turn": turn})
-        user_msg: dict = {"role": "user", "content": text}
-        if attachments:
-            parts = [{"type": "text", "text": text}]
-            for item in attachments:
-                if isinstance(item, dict) and item.get("data"):
-                    parts.append({"type": "image", "data": item["data"],
-                                  "media_type": item.get("media_type", "image/png")})
-            user_msg = {"role": "user", "content": parts}
+        user_msg = self._user_message(text, attachments)
+        found = images.message_images(user_msg)
+        if found:
+            # Итоговые (ужатые) картинки — событием: по нему журнал вернёт их
+            # в историю, а лента покажет, что и какого размера ушло модели.
+            self.publish({"type": "user.images", "images": [images.strip(p) for p in found]})
         self._turn_marks.append((turn, len(self._history)))
         self._history.append(user_msg)
         # 0 — без потолка: в живом чате тормоз — человек (Esc) и защита от
@@ -710,8 +710,7 @@ class Agent:
             if self._interrupt.is_set():
                 return "interrupted"
             try:
-                result = self.router.chat(self._history, self._specs(),
-                                          ref=self.model_ref, on_event=self._emit)
+                result = self._model_chat(self._history, self._specs(), on_event=self._emit)
             except Exception:
                 if self._interrupt.is_set():
                     # Отмена стрима могла и бросить: частичного текста нет,
@@ -745,11 +744,7 @@ class Agent:
             self.publish({"type": "agent.text.done"})
             if not result.tool_calls:
                 if self._queue:
-                    nxt = self._queue.pop(0)
-                    self._history.append({"role": "user", "content": nxt["text"]})
-                    self.publish({"type": "user.inject", "text": nxt["text"]})
-                    self.publish({"type": "notice", "level": "info",
-                                  "text": "Сообщение из очереди ушло следующим шагом"})
+                    self._inject(self._queue.pop(0))
                     continue
                 if nudges < nudge_limit and self._stall_nudge(result):
                     nudges += 1
@@ -761,11 +756,7 @@ class Agent:
             if self._interrupt.is_set():
                 return "interrupted"
             if self._queue:
-                nxt = self._queue.pop(0)
-                self._history.append({"role": "user", "content": nxt["text"]})
-                self.publish({"type": "user.inject", "text": nxt["text"]})
-                self.publish({"type": "notice", "level": "info",
-                              "text": "Сообщение из очереди ушло следующим шагом"})
+                self._inject(self._queue.pop(0))
         self.publish({"type": "notice", "level": "warn",
                       "text": "Лимит шагов исчерпан: " + str(max_steps)})
         return self._limit_summary(max_steps) if summarize else "limit"
@@ -786,8 +777,7 @@ class Agent:
         self._history.append({"role": "user", "content": text})
         self.publish({"type": "harness.nudge", "kind": "limit", "text": text})
         try:
-            result = self.router.chat(self._history, self._specs(),
-                                      ref=self.model_ref, on_event=self._emit)
+            result = self._model_chat(self._history, self._specs(), on_event=self._emit)
         except Exception as exc:  # noqa: BLE001 — итог по желанию: лимит уже объявлен
             if self._interrupt.is_set():
                 return "interrupted"
@@ -866,17 +856,7 @@ class Agent:
                           "decision": "allow", "by": "human",
                           "reason": "Команда самого человека: Предохранитель не спрашивает"})
             result = tool.run(self.ctx, args)
-            limit = 8000
-            if self.settings is not None:
-                limit = int(self.settings.get("tools.output_limit", 8000) or 8000)
-            output, _path = truncate_output(result.text, limit, self.ctx.output_dir,
-                                            tool.name)
-            output = redact(output, self.secrets)
-            summary = output.splitlines()[0][:200] if output else ""
-            self.publish({"type": "tool.result", "id": call_id, "ok": result.ok,
-                          "summary": summary, "output": output})
-            self._history.append({"role": "tool", "tool_call_id": call_id,
-                                  "name": tool.name, "content": output})
+            self._record_result(tool.name, call_id, result)
             return None
         decision = self.guard.decide(tool.name, tool.is_mutating(args), args, intent, self.mode)
         final_args = args
@@ -902,19 +882,144 @@ class Agent:
             path = Path(raw) if raw else None
             if path is not None:
                 self._checkpoints.note_after(path if path.is_absolute() else self.cwd / path)
+        self._record_result(tool.name, call_id, result)
+        if result.data and result.data.get("todo_items") is not None:
+            self.publish({"type": "todo", "items": result.data["todo_items"]})
+        return None
+
+    def _record_result(self, name: str, call_id: str, result) -> None:
+        """Результат тула — в ленту и историю; картинки (read, MCP) — частями
+        сообщения, в событие — только их файлы, без base64."""
         limit = 8000
         if self.settings is not None:
             limit = int(self.settings.get("tools.output_limit", 8000) or 8000)
-        output, _path = truncate_output(result.text, limit, self.ctx.output_dir, tool.name)
+        output, _path = truncate_output(result.text, limit, self.ctx.output_dir, name)
         output = redact(output, self.secrets)
         summary = output.splitlines()[0][:200] if output else ""
-        self.publish({"type": "tool.result", "id": call_id, "ok": result.ok,
-                      "summary": summary, "output": output})
-        if result.data and result.data.get("todo_items") is not None:
-            self.publish({"type": "todo", "items": result.data["todo_items"]})
-        self._history.append({"role": "tool", "tool_call_id": call_id,
-                              "name": tool.name, "content": output})
+        parts, notes = self._tool_images((result.data or {}).get("images") or [])
+        if notes:
+            output = (output + "\n" if output else "") + "\n".join(notes)
+        event = {"type": "tool.result", "id": call_id, "ok": result.ok,
+                 "summary": summary, "output": output}
+        if parts:
+            event["images"] = [images.strip(p) for p in parts]
+        self.publish(event)
+        message = {"role": "tool", "tool_call_id": call_id, "name": name, "content": output}
+        if parts:
+            message["images"] = parts
+        self._history.append(message)
+
+    def _tool_images(self, raw: list) -> tuple[list, list]:
+        """Картинки из данных результата → (части с файлами, пометки об отказах)."""
+        parts, notes = [], []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                if item.get("ref") and item.get("data"):
+                    parts.append(dict(item, type="image"))  # уже готова (read)
+                elif item.get("ref"):
+                    part = images.hydrate(dict(item, type="image"))
+                    if not images.is_image(part):
+                        notes.append(part.get("text", ""))
+                        continue
+                    parts.append(part)
+                elif item.get("data"):
+                    parts.append(images.from_b64(str(item["data"]), str(item.get("media_type") or ""),
+                                                 str(item.get("name") or ""), settings=self.settings,
+                                                 folder=self._images_folder()))
+            except images.ImageError as exc:
+                notes.append("[картинка не приложена: " + str(exc) + "]")
+        return parts, notes
+
+    def _images_folder(self) -> Path | None:
+        # Эфемерная клетка (работник) не мусорит в общее хранилище Луны.
+        if self.cage is not None and getattr(self.cage, "ephemeral", True):
+            return Path(self.ctx.output_dir) / "images"
         return None
+
+    def _user_message(self, text: str, attachments) -> dict:
+        """Сообщение человека: текст плюс картинки-вложения (файлы, буфер, клиент)."""
+        parts: list = []
+        for item in attachments or []:
+            try:
+                if isinstance(item, str):
+                    path = Path(item).expanduser()
+                    if not path.is_absolute():
+                        path = self.cwd / path
+                    # @путь к обычному файлу — просто текст, его прочтут тулом.
+                    if images.looks_like_image_path(path) and path.is_file():
+                        parts.append(images.from_path(path, settings=self.settings,
+                                                      folder=self._images_folder()))
+                elif isinstance(item, dict) and item.get("data"):
+                    parts.append(images.from_b64(str(item["data"]), str(item.get("media_type") or ""),
+                                                 str(item.get("name") or ""), settings=self.settings,
+                                                 folder=self._images_folder()))
+                elif isinstance(item, dict) and item.get("ref"):
+                    # Файл от чата (буфер, перетащили) — сырой: ужать по настройкам.
+                    part = images.from_path(str(item["ref"]), settings=self.settings,
+                                            folder=self._images_folder())
+                    if item.get("name"):
+                        part["name"] = str(item["name"])
+                    parts.append(part)
+            except images.ImageError as exc:
+                parts.append({"type": "text", "text": "[картинка не приложена: " + str(exc) + "]"})
+                self.publish({"type": "notice", "level": "warn",
+                              "text": "Картинка не приложена: " + str(exc)})
+        if not parts:
+            return {"role": "user", "content": text}
+        return {"role": "user", "content": [{"type": "text", "text": text}] + parts}
+
+    def _inject(self, item: dict) -> None:
+        """Сообщение из очереди — следующим шагом идущего хода."""
+        message = self._user_message(item["text"], item.get("attachments"))
+        self._history.append(message)
+        event = {"type": "user.inject", "text": item["text"]}
+        found = images.message_images(message)
+        if found:
+            event["images"] = [images.strip(p) for p in found]
+        self.publish(event)
+        self.publish({"type": "notice", "level": "info",
+                      "text": "Сообщение из очереди ушло следующим шагом"})
+
+    def _vision_ctl(self):
+        if self._vision is None:
+            from .vision import Vision
+
+            self._vision = Vision(self.router, self.settings, self.publish)
+        return self._vision
+
+    def _main_ref(self) -> str:
+        if self.model_ref:
+            return self.model_ref
+        role_ref = getattr(self.router, "role_ref", None)
+        return str(role_ref("main") or "") if callable(role_ref) else ""
+
+    def _model_chat(self, messages, tools, *, on_event=None):
+        """Вызов главной модели с картинками по её зрению.
+
+        Отказ провайдера из-за картинки не роняет ход: модель помечается
+        слепой, и тот же запрос уходит с описаниями вместо картинок.
+        """
+        from ..router.errors import is_blind_model, is_image_refusal
+        from .vision import has_images
+
+        vision = self._vision_ctl()
+        ref = self._main_ref()
+        view = vision.view(messages, ref)
+        try:
+            return self.router.chat(view, tools, ref=self.model_ref, on_event=on_event)
+        except Exception as exc:
+            if (self._interrupt.is_set() or not has_images(view) or not is_image_refusal(exc)
+                    or vision.mode() != "auto"):
+                raise
+            body = str(getattr(exc, "body", "") or exc)
+            vision.mark_blind(ref, persist=is_blind_model(exc), why=body)
+            self.publish({"type": "notice", "level": "warn",
+                          "text": "Модель " + (ref or "") + " отказалась от картинки: "
+                                  + body[:160].replace("\n", " ")})
+        return self.router.chat(vision.view(messages, ref), tools, ref=self.model_ref,
+                                on_event=on_event)
 
     def _deny(self, call_id: str, tool_name: str, reason: str) -> None:
         text = denied_text(reason)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ..core import images
 from .registry import Tool, ToolResult
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
@@ -42,6 +43,8 @@ def _read(ctx, args) -> ToolResult:
     if not path.is_file():
         return ToolResult(False, "Нет такого файла: " + str(path))
     raw = path.read_bytes()
+    if images.sniff(raw[:16]) is not None:
+        return _read_image(ctx, path, raw)
     if b"\x00" in raw[:4096]:
         return ToolResult(False, "Файл похож на бинарный, текстом не читаю: " + str(path))
     text = raw.decode("utf-8", errors="replace")
@@ -52,6 +55,18 @@ def _read(ctx, args) -> ToolResult:
     chunk = lines[start:start + limit]
     numbered = "\n".join(str(start + i + 1) + "\t" + line for i, line in enumerate(chunk))
     return ToolResult(True, numbered or "(пустой файл)")
+
+
+def _read_image(ctx, path: Path, raw: bytes) -> ToolResult:
+    """Картинку read отдаёт модели как картинку (зрение), а не байтами."""
+    try:
+        folder = getattr(getattr(ctx, "agent", None), "_images_folder", lambda: None)()
+        part = images.prepare(raw, path.name, settings=ctx.settings, folder=folder)
+    except images.ImageError as exc:
+        return ToolResult(False, str(exc) + ": " + str(path))
+    # Байты уже ужатые и сохранённые: цикл не будет делать это второй раз.
+    note = "Картинка " + images.label(part) + " — приложена к этому ответу: " + str(path)
+    return ToolResult(True, note, data={"images": [part]})
 
 
 def _checkpoint(ctx, path) -> None:
@@ -149,7 +164,8 @@ def _grep(ctx, args) -> ToolResult:
 
 
 def read_tool() -> Tool:
-    return Tool("read", "Прочитать текстовый файл с номерами строк.",
+    return Tool("read", "Прочитать текстовый файл с номерами строк; картинку (PNG, JPEG, GIF, "
+                "WebP, BMP) — посмотреть: она придёт в ответе как изображение.",
                 {"type": "object", "properties": {
                     "path": {"type": "string"},
                     "offset": {"type": "integer", "description": "первая строка, с 1"},

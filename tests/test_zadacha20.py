@@ -486,10 +486,15 @@ class HabitsTest(unittest.TestCase):
 
     def test_paste_file_path_becomes_attachment(self):
         app = make_app(self)
-        target = Path(app.cwd) / "pic.png"
-        target.write_bytes(b"\x89PNG")
+        target = Path(app.cwd) / "notes.txt"
+        target.write_text("заметка", encoding="utf-8")
         app.handle_paste(Paste(str(target)))
         self.assertTrue(app.editor.text.startswith("@"))
+        # Картинка ложится плашкой-вложением, а не @путём.
+        picture = Path(app.cwd) / "pic.png"
+        picture.write_bytes(b"\x89PNG")
+        app.handle_paste(Paste(str(picture)))
+        self.assertIn("[картинка 1: pic.png]", app.editor.text)
 
     def test_paste_click_expands(self):
         app = make_app(self)

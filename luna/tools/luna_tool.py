@@ -89,7 +89,9 @@ def _about(ctx, args) -> ToolResult:
 
     return _ok("\n".join([
         "Луна " + __version__ + " — сессионный агент «Лунапарк»: код, анализ, дизайн, монтаж.",
-        "Умею: файлы (read/write/edit/glob/grep), оболочка (bash), веб (web_fetch/web_search), "
+        "Умею: файлы (read/write/edit/glob/grep), картинки (read, вложения человека — Alt+V и "
+        "перетаскивание, ответы MCP; модель без зрения получает их описанием от model.vision), "
+        "оболочка (bash), веб (web_fetch/web_search), "
         "план (todo), вопросы человеку (ask_user), манеры речи (manner), MCP-серверы, скиллы (skill), "
         "откат ходов (/undo, /rewind) и сжатие контекста (/compact), сессии (/sessions, luna --continue), "
         "панели (/panels), компаньон Ниблер.",

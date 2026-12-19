@@ -81,7 +81,8 @@ class FakeModelClient:
             step = self.script.pop(0)
             if "error" in step:
                 code = int(step["error"])
-                raise HttpError(code, json.dumps({"error": {"message": "ошибка сценария"}}))
+                raise HttpError(code, json.dumps({"error": {
+                    "message": step.get("message") or "ошибка сценария"}}))
             reasoning = step.get("reasoning", "")
             if reasoning:
                 result.thinking = reasoning

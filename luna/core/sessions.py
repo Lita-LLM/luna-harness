@@ -340,6 +340,19 @@ def build_history(records: list) -> list:
 SEP = "\n\n"  # склейка переноса с сообщением — как в mind.loop
 
 
+def _pictures(raw) -> list:
+    """Картинки записи журнала: только ссылки на файлы, байты подгрузит агент
+    (core/images.hydrate) — base64 в журнал не пишется."""
+    return [dict(p, type="image") for p in raw or []
+            if isinstance(p, dict) and p.get("ref")]
+
+
+def _user(text: str, pictures: list | None) -> dict:
+    if not pictures:
+        return {"role": "user", "content": text}
+    return {"role": "user", "content": [{"type": "text", "text": text}] + list(pictures)}
+
+
 def build_state(records: list) -> dict:
     """История сообщений агента из записей журнала (ЗАДАЧА-10, п. 1).
 
@@ -394,7 +407,7 @@ def build_state(records: list) -> dict:
             history.append({"role": "assistant", "content": "".join(text_parts)})
             text_parts.clear()
 
-    def start_turn(text: str) -> None:
+    def start_turn(text: str, pictures: list | None = None) -> None:
         nonlocal turn, carry
         flush_text()
         if carry:
@@ -404,7 +417,7 @@ def build_state(records: list) -> dict:
             carry = []
         turn += 1
         marks.append((turn, len(history)))
-        history.append({"role": "user", "content": text})
+        history.append(_user(text, pictures))
 
     for rec in records:
         kind = rec.get("kind")
@@ -470,11 +483,21 @@ def build_state(records: list) -> dict:
                 pending_in_history = True
             call_id = str(data.get("id") or "")
             name = open_calls.pop(call_id, "")
-            history.append({"role": "tool", "tool_call_id": call_id,
-                            "name": name,
-                            "content": str(data.get("output") or "")})
+            message = {"role": "tool", "tool_call_id": call_id, "name": name,
+                       "content": str(data.get("output") or "")}
+            pictures = _pictures(data.get("images"))
+            if pictures:
+                message["images"] = pictures
+            history.append(message)
         elif etype == "turn.start":
             active = True
+        elif etype == "user.images":
+            # Картинки реплики хода — какими их отдал модели агент (ужатые).
+            pictures = _pictures(data.get("images"))
+            idx = marks[-1][1] if marks else -1
+            if pictures and 0 <= idx < len(history) and history[idx].get("role") == "user" \
+                    and isinstance(history[idx].get("content"), str):
+                history[idx] = _user(history[idx]["content"], pictures)
         elif etype == "session.unsent":
             # /undo снял непрочитанное сообщение: из ожидающих — последнее такое.
             gone = str(data.get("text") or "")
@@ -492,7 +515,7 @@ def build_state(records: list) -> dict:
             if injects and etype == "user.inject":
                 injects.pop(0)
             flush_text()
-            history.append({"role": "user", "content": str(data.get("text") or "")})
+            history.append(_user(str(data.get("text") or ""), _pictures(data.get("images"))))
         elif etype == "turn.done":
             if text_parts:
                 history.append({"role": "assistant",

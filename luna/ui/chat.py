@@ -1923,15 +1923,27 @@ class ChatApp:
             items.append(PickerItem(key="__inherit__", title="как главная",
                                     detail="своей модели у роли нет",
                                     mark="" if current else "→"))
+        from ..router.core import parse_ref
+
+        default = str(self.settings.get("model.provider") or "")
+
+        def same(ref: str) -> tuple:
+            # «auto/x» и «omniroute:auto/x» при провайдере omniroute — одна модель.
+            return parse_ref(ref, default)
+
+        now = same(current) if current else None
         seen = set()
         for ref in [current] + list(remote):
-            if not ref or ref in seen:
+            if not ref or same(ref) in seen:
                 continue
-            seen.add(ref)
+            seen.add(same(ref))
             items.append(PickerItem(key=ref, title=ref,
-                                    detail="сейчас" if ref == current else "",
-                                    mark="→" if ref == current else ""))
+                                    detail="сейчас" if same(ref) == now else "",
+                                    mark="→" if same(ref) == now else ""))
         return items
+
+    _MODELPICK_HINT = ("печатайте — поиск · Enter — выбрать (нет в списке — возьмёт "
+                       "набранное) · Esc — закрыть")
 
     def open_model_choice(self, role: str) -> None:
         """Второй экран /model: модели провайдера списком с поиском и кликом.
@@ -1944,8 +1956,7 @@ class ChatApp:
         self._open_picker(
             "modelpick", "Модель на все роли" if role == "__all__" else "Модель роли " + role,
             self._model_choice_items(role, []),
-            hint="печатайте — поиск · Enter — выбрать · Esc — закрыть",
-            preview_lines=0)
+            hint=self._MODELPICK_HINT, preview_lines=0)
         picker = self.picker
 
         def fetch() -> None:
@@ -1957,10 +1968,14 @@ class ChatApp:
                 models = router.fetch_models()
             except Exception:  # noqa: BLE001 — нет сети или ключа не роняет экран
                 return
+            provider = str(self.settings.get("model.provider") or "")
+            if provider:
+                # С провайдером в ссылке: у «qwen3:8b» без него двоеточие
+                # прочиталось бы как провайдер «qwen3».
+                models = [provider + ":" + m for m in models]
             if self.picker is picker:
                 picker.set_items(self._model_choice_items(role, models))
-                picker.hint = ("печатайте — поиск · Enter — выбрать · Esc — закрыть"
-                               " · моделей в списке: " + str(len(models)))
+                picker.hint = self._MODELPICK_HINT + " · моделей в списке: " + str(len(models))
                 self._last_change = self._clock()
 
         threading.Thread(target=fetch, daemon=True).start()
@@ -2209,6 +2224,19 @@ class ChatApp:
             if key.name == "tab":
                 picker._move(-1 if "shift" in key.mods else 1)
                 return
+        if key.label == "ctrl+v":
+            # Терминал без своей вставки шлёт Ctrl+V клавишей — берём буфер сами.
+            try:
+                picker.paste(_clipboard_text() or "")
+            except Exception:  # noqa: BLE001 — чужой буфер не роняет Луну
+                pass
+            return
+        if (self._picker_kind == "modelpick" and key.name == "enter" and picker.mode == "list"
+                and picker.filter.strip() and not picker.filtered()):
+            # Набранного нет в списке — это и есть ссылка: Enter не должен молчать.
+            self.picker = None
+            self._set_role_model(self._model_role, picker.filter.strip())
+            return
         action = picker.handle_key(key)
         if action is not None:
             self._route_picker_action(action)
@@ -4528,9 +4556,11 @@ class ChatApp:
             return
         if self.pending_guard is not None and not self.guard_editing:
             return
-        if self.picker is not None and self.picker.mode == "input":
-            # Вставка — в поле выбиралки (ключ в пульте, путь, имя), а не
-            # в поле чата под ней.
+        if self.picker is not None and (self.picker.mode == "input"
+                                        or self._picker_kind != "remote"):
+            # Вставка — в поле выбиралки (ключ в пульте, путь, имя) или в её
+            # поиск, а не в поле чата под ней. У зеркала чужой выбиралки
+            # поиск живёт на хосте — туда по-старому.
             self.picker.paste(paste.text)
             self._last_change = self._clock()
             return

@@ -122,9 +122,14 @@ class Picker:
         self._input_secret = secret
 
     def paste(self, text: str) -> None:
-        """Вставка в поле ввода: одной строкой, переводы строк — прочь."""
+        """Вставка одной строкой, переводы строк — прочь: в поле ввода, а в
+        списке — в поиск (иначе она уходила в чат под выбиралкой, и следующий
+        Enter выбирал не то)."""
         if self.mode == "input":
             self._input_text += " ".join((text or "").split()) if not self._input_secret                 else "".join((text or "").split())
+        elif self.mode == "list":
+            self.filter += " ".join((text or "").split())
+            self._fix_selection()
 
     # --- клавиши -------------------------------------------------------------
 

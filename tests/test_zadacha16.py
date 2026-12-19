@@ -102,6 +102,39 @@ class CommandsTest(unittest.TestCase):
         app.submit_text("/model fast ollama:llama")
         self.assertEqual(app.settings.get("model.fast"), "ollama:llama")
 
+    def test_model_picker_paste_and_typed_ref_save_on_enter(self):
+        # Вставка уходила в чат под выбиралкой, а Enter на пустом поиске молчал:
+        # роль «не сохранялась».
+        from luna.ui.keys import Paste
+
+        def open_vision(app):
+            app.submit_text("/model")
+            while app.picker.current().key != "vision":
+                app.handle_key(key("down"))
+            with mock.patch("luna.router.core.Router.fetch_models",
+                            return_value=["alibaba/qwen4-max", "qwen3:8b"]):
+                app.handle_key(key("enter"))
+                deadline = time.monotonic() + 5
+                while len(app.picker.items) < 4 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            # Из списка — с провайдером: «qwen3:8b» без него читался бы как провайдер qwen3.
+            self.assertIn("omni:qwen3:8b", [i.key for i in app.picker.items])
+
+        app = make_app(self, **{"model.provider": "omni"})
+        open_vision(app)
+        app.handle_paste(Paste("omni:alibaba/qwen4-max"))
+        self.assertEqual(app.editor.text, "")
+        app.handle_key(key("enter"))
+        self.assertEqual(app.settings.get("model.vision"), "omni:alibaba/qwen4-max")
+
+        app = make_app(self, **{"model.provider": "omni"})
+        open_vision(app)
+        for ch in "lms:gemma":
+            app.handle_key(key("char", ch))
+        app.handle_key(key("enter"))
+        self.assertIsNone(app.picker)
+        self.assertEqual(app.settings.get("model.vision"), "lms:gemma")
+
     def test_doctor_runs_in_chat(self):
         app = make_app(self)
         app.submit_text("/doctor")

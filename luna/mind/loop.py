@@ -1001,7 +1001,7 @@ class Agent:
         Отказ провайдера из-за картинки не роняет ход: модель помечается
         слепой, и тот же запрос уходит с описаниями вместо картинок.
         """
-        from ..router.errors import is_blind_model, is_image_refusal
+        from ..router.errors import is_blind_model, is_image_refusal, is_image_suspect
         from .vision import has_images
 
         vision = self._vision_ctl()
@@ -1010,16 +1010,25 @@ class Agent:
         try:
             return self.router.chat(view, tools, ref=self.model_ref, on_event=on_event)
         except Exception as exc:
-            if (self._interrupt.is_set() or not has_images(view) or not is_image_refusal(exc)
+            if (self._interrupt.is_set() or not has_images(view) or not is_image_suspect(exc)
                     or vision.mode() != "auto"):
                 raise
+            explicit = is_image_refusal(exc)
             body = str(getattr(exc, "body", "") or exc)
             vision.mark_blind(ref, persist=is_blind_model(exc), why=body)
+            what = (" отказалась от картинки" if explicit else
+                    " не приняла запрос с картинкой (HTTP " + str(getattr(exc, "http_status", "")) + ")")
             self.publish({"type": "notice", "level": "warn",
-                          "text": "Модель " + (ref or "") + " отказалась от картинки: "
-                                  + body[:160].replace("\n", " ")})
-        return self.router.chat(vision.view(messages, ref), tools, ref=self.model_ref,
-                                on_event=on_event)
+                          "text": "Модель " + (ref or "") + what + ": "
+                                  + body[:160].replace("\n", " ") + " — повторяю без картинок"})
+        try:
+            return self.router.chat(vision.view(messages, ref), tools, ref=self.model_ref,
+                                    on_event=on_event)
+        except Exception:
+            if not explicit:
+                # Без картинок тоже отказ — дело было не в них: зрение не отнимаем.
+                vision.unmark_blind(ref)
+            raise
 
     def _deny(self, call_id: str, tool_name: str, reason: str) -> None:
         text = denied_text(reason)

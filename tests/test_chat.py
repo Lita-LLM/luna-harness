@@ -734,12 +734,29 @@ class CopyTest(unittest.TestCase):
         from luna.ui import clipboard
 
         with mock.patch.object(clipboard, "IS_WINDOWS", True), \
-                mock.patch.object(clipboard, "_clip_exe", lambda text: True):
+                mock.patch.object(clipboard, "_windows_copy", lambda text: True):
             self.assertEqual(clipboard.copy_text("текст", write=lambda s: None),
                              "osc52+clip")
             self.assertEqual(clipboard.copy_text("текст"), "clip")
         with mock.patch.object(clipboard, "IS_WINDOWS", False):
             self.assertEqual(clipboard.copy_text("текст"), "none")
+
+    def test_windows_copy_unicode_first_clip_exe_in_console_codepage(self):
+        from unittest import mock
+
+        from luna.ui import clipboard
+
+        with mock.patch.object(clipboard, "_set_unicode_text", return_value=True), \
+                mock.patch.object(clipboard, "_clip_exe") as clip:
+            self.assertTrue(clipboard._windows_copy("текст"))
+        clip.assert_not_called()
+        # clip.exe читает stdin в OEM-кодировке консоли: cp1251 давал «╧юяЁюсєщ».
+        with mock.patch.object(clipboard, "_set_unicode_text", return_value=False), \
+                mock.patch.object(clipboard, "_console_encoding", return_value="cp866"), \
+                mock.patch.object(clipboard.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertTrue(clipboard._windows_copy("Попробуй"))
+        self.assertEqual(run.call_args.kwargs["input"], "Попробуй".encode("cp866"))
 
     def make_feed_app(self):
         app = make_app()

@@ -1,8 +1,8 @@
 """Зрение главной модели: картинки прямо, а слепой — словами модели зрения.
 
 Режим vision.mode: auto — картинки уходят модели как есть, а если
-провайдер отказал из-за картинки, модель считается слепой и картинки
-дальше идут описанием от роли «зрение» (model.vision); direct — всегда как
+провайдер отказал на запрос с картинкой и без неё запрос прошёл, модель
+считается слепой и картинки дальше идут описанием от роли «зрение» (model.vision); direct — всегда как
 есть; describe — всегда описанием. Нет модели зрения — честная пометка
 вместо картинки: ход не падает, а модель знает, чего не видит.
 
@@ -96,12 +96,20 @@ class Vision:
             except OSError:
                 pass
 
+    def unmark_blind(self, ref: str) -> None:
+        """Снять пометку этой сессии: отказ оказался не из-за картинки."""
+        self._blind.discard(ref)
+
     def describer(self, main_ref: str) -> str:
-        """Ссылка модели зрения, если она назначена и это не сама главная."""
+        """Ссылка модели зрения, если она назначена и это не сама главная.
+
+        Слепую модель зрения тоже возвращаем: пометка тогда честно скажет,
+        что картинку не приняла и она, а не «модель зрения не назначена».
+        """
         if self.settings is None:
             return ""
         ref = str(self.settings.get("model.vision", "") or "")
-        if not ref or ref == main_ref or self.is_blind(ref):
+        if not ref or ref == main_ref:
             return ""
         return ref
 
@@ -157,12 +165,29 @@ class Vision:
             out.append(m)
         return out
 
+    def _describer_failed(self, describer: str, exc: BaseException) -> None:
+        """Модель зрения не приняла картинку — больше её не дёргаем и говорим почему."""
+        from ..router.errors import is_blind_model, is_image_suspect
+
+        if not is_image_suspect(exc) or self.is_blind(describer):
+            return
+        body = str(getattr(exc, "body", "") or exc)
+        self.mark_blind(describer, persist=is_blind_model(exc), why=body)
+        self.publish({"type": "notice", "level": "warn",
+                      "text": "Модель зрения " + describer + " не приняла картинку: "
+                              + body[:160].replace("\n", " ")
+                              + ". Назначить другую — /models, роль «зрение»."})
+
     def _tell(self, main_ref: str, describer: str) -> None:
         key = main_ref + "→" + describer
         if key in self._told:
             return
         self._told.add(key)
-        if describer:
+        if describer and self.is_blind(describer):
+            text = ((main_ref or "Главная модель") + " картинок не видит, а модель зрения " + describer
+                    + " их тоже не принимает: вместо картинок будет пометка. Назначить другую — /models, "
+                    "роль «зрение».")
+        elif describer:
             text = ("Картинки для " + (main_ref or "главной модели") + " описывает словами модель зрения "
                     + describer + ".")
         else:
@@ -180,6 +205,9 @@ class Vision:
             cached = self._descriptions.get(key) or self._disk_description(part, describer)
         if cached:
             return head + ", описание от " + describer + "]\n" + cached
+        if self.is_blind(describer):
+            return (head + ": модель " + (main_ref or "") + " её не видит, а модель зрения " + describer
+                    + " её тоже не приняла. Файл: " + str(part.get("ref") or "") + "]")
         try:
             full = images.hydrate(part)
             if not images.is_image(full):
@@ -188,6 +216,7 @@ class Vision:
                 {"type": "text", "text": DESCRIBE_PROMPT}, full]}], None, role="vision", ref=describer)
             text = (result.text or "").strip()
         except Exception as exc:  # noqa: BLE001 — без описания ход всё равно идёт
+            self._describer_failed(describer, exc)
             return head + ": описать не вышло (" + str(exc)[:160] + "). Файл: " + str(part.get("ref") or "") + "]"
         if not text:
             return head + ": модель зрения ответила пустотой]"

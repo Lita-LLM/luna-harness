@@ -47,6 +47,22 @@ def is_image_refusal(exc: BaseException) -> bool:
     return False
 
 
+# Эти 4xx про ключ, деньги и частоту — картинка тут ни при чём.
+_NOT_IMAGE_STATUS = {401, 402, 403, 408, 409, 425, 429}
+
+
+def is_image_suspect(exc: BaseException) -> bool:
+    """4xx на запрос с картинкой, который мог случиться из-за неё.
+
+    Шире is_image_refusal: шлюзы не всегда говорят про картинку — ОмниРоут
+    на auto/… с картинкой отвечает 404 «Model not found». Проверяется
+    повтором без картинки, а не текстом ошибки.
+    """
+    if not isinstance(exc, HttpError) or not 400 <= exc.http_status < 500:
+        return False
+    return exc.http_status not in _NOT_IMAGE_STATUS and not is_context_overflow(exc)
+
+
 def is_blind_model(exc: BaseException) -> bool:
     """Отказ похож именно на «модель картинок не видит», а не на размер."""
     if not is_image_refusal(exc):

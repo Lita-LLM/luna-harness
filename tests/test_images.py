@@ -248,6 +248,54 @@ class AgentImagesTest(unittest.TestCase):
         self.assertTrue(any("модель зрения" in str(e.get("text")) for e in self.events
                             if e.get("type") == "notice"))
 
+    def test_gateway_404_on_image_retries_without_images(self):
+        # ОмниРоут на auto/… с картинкой: 404 «Model not found» без слова «image».
+        from luna.devtools.fake_llm import seen_requests, set_script
+
+        a, b = self.proj / "a.png", self.proj / "b.png"
+        a.write_bytes(png(2, 2))
+        b.write_bytes(png(3, 3))
+        self.settings.set("model.vision", "fake:echo")
+        set_script([{"error": 404, "message": "Model not found"},
+                    {"error": 404, "message": "Model not found"},
+                    {"text": "Без картинок."}])
+        agent = self.agent()
+        self.assertEqual(agent.run_turn("глянь", [{"ref": str(a)}, {"ref": str(b)}]), "end")
+        # Главная, одна попытка описания (вторую картинку модель зрения уже не получает), повтор.
+        self.assertEqual(len(seen_requests()), 3)
+        final = json.dumps(seen_requests()[-1]["messages"], ensure_ascii=False)
+        self.assertEqual(self.sent_images(seen_requests()[-1]), [])
+        self.assertIn("тоже не приняла", final)
+        notices = " | ".join(str(e.get("text")) for e in self.events if e.get("type") == "notice")
+        self.assertIn("не приняла запрос с картинкой (HTTP 404)", notices)
+        self.assertIn("Модель зрения fake:echo не приняла картинку", notices)
+        # Без слов «не поддерживаю картинки» слепоту на диск не пишем.
+        self.assertFalse((self.home / "local" / "vision.json").exists())
+
+    def test_failure_without_images_too_keeps_sight(self):
+        from luna.devtools.fake_llm import set_script
+
+        shot = self.proj / "shot.png"
+        shot.write_bytes(png())
+        set_script([{"error": 400, "message": "bad tool schema"},
+                    {"error": 400, "message": "bad tool schema"}])
+        agent = self.agent()
+        self.assertNotEqual(agent.run_turn("глянь", [{"ref": str(shot)}]), "end")
+        self.assertFalse(agent._vision_ctl().is_blind("fake:script"))
+
+    def test_image_suspect_statuses(self):
+        from luna.net.http_client import HttpError
+        from luna.router.errors import is_image_refusal, is_image_suspect
+
+        def err(status, body):
+            return HttpError(status, body)
+
+        self.assertTrue(is_image_suspect(err(404, '{"error":{"message":"Model not found"}}')))
+        self.assertFalse(is_image_refusal(err(404, '{"error":{"message":"Model not found"}}')))
+        for status in (401, 403, 429, 500):
+            self.assertFalse(is_image_suspect(err(status, "image")), status)
+        self.assertFalse(is_image_suspect(err(400, "maximum context length exceeded")))
+
     def test_keep_last_sends_only_recent_images(self):
         from luna.devtools.fake_llm import seen_requests, set_script
 

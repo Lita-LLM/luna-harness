@@ -5957,7 +5957,18 @@ class ChatApp:
             elif any(role == "hint" for _t, role in spans):
                 self._key_zones(buf, "".join(t for t, _r in spans), 1, row, width)
 
+    def _follow_main_model(self) -> None:
+        """Сменили главную (/model, пульт, профиль, файл) — статус-бар сразу
+        показывает новую. Иначе до следующего ответа там висела прежняя, и
+        выглядело так, будто выбор не сохранился."""
+        main = str(self.settings.get("model.main") or "")
+        seen = getattr(self, "_seen_main", None)
+        self._seen_main = main
+        if seen is not None and main != seen and main:
+            self.model = main
+
     def _status_line(self, buf: Buffer, y: int, cols: int, now: float) -> None:
+        self._follow_main_model()
         buf.fill_rect(0, y, cols, 1, " ", bg=STATUS_BG)
         variant = str(self.settings.get("ui.statusline") or "full")
         if variant == "off":

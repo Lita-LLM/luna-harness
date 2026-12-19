@@ -102,6 +102,18 @@ class CommandsTest(unittest.TestCase):
         app.submit_text("/model fast ollama:llama")
         self.assertEqual(app.settings.get("model.fast"), "ollama:llama")
 
+    def test_status_bar_follows_new_main_model(self):
+        # До следующего ответа статус-бар показывал прежнюю модель — казалось,
+        # что выбор в /model не сохранился.
+        app = make_app(self)
+        app.on_agent_event({"type": "usage", "model": "auto/pro-coding", "input": 1,
+                            "output": 1, "cost": 0.0, "context_pct": 1})
+        app._follow_main_model()
+        self.assertEqual(app.model, "auto/pro-coding")
+        app.submit_text("/model omni:ali/qwen4-max")
+        app._follow_main_model()
+        self.assertEqual(app.model, "omni:ali/qwen4-max")
+
     def test_model_picker_paste_and_typed_ref_save_on_enter(self):
         # Вставка уходила в чат под выбиралкой, а Enter на пустом поиске молчал:
         # роль «не сохранялась».

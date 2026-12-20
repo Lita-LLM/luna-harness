@@ -125,6 +125,14 @@ def environment_section(cwd: Path) -> str:
     return "\n".join(lines)
 
 
+def _self_process_line() -> str:
+    import sys
+
+    exe = os.path.basename(sys.executable or "") or "python"
+    return ("Ты сама работаешь в процессе " + exe + " (PID " + str(os.getpid()) + ") — "
+            "в том же терминале, что и программы, которые ты запускаешь.")
+
+
 def self_section(settings=None) -> str:
     """Минимум самоосознанности: кто ты и где твои настройки — только факты."""
     from .. import __version__
@@ -146,6 +154,25 @@ def self_section(settings=None) -> str:
         "подскажи ему как (Shift+Tab, luna set), но не обходи — ни тулом, ни правкой settings.json, ни через bash.",
         "Ключ API в чат не принимай: попроси человека открыть /pult (пульт ИИ) — там ключ вводится скрытым полем.",
         "Не выдумывай возможности, которых за собой не знаешь: сверься с luna about.",
+        "",
+        "# Не убей себя",
+        "",
+        _self_process_line(),
+        "Никогда не убивай процессы по имени: taskkill /IM python.exe, Stop-Process -Name python, "
+        "pkill python, killall — под такое попадаешь и ты сама. Ход оборвётся посреди работы, "
+        "а терминал человека останется сломанным (мышь будет печатать координаты вместо ввода). "
+        "Такие команды тул bash и так не выполнит.",
+        "Как останавливать свои программы правильно:",
+        "- Программу, которую надо запустить и потом закрыть (сервер, игру, GUI для проверки), "
+        "запускай тулом bash с background: true и без start — он вернёт pid (со start pid достался "
+        "бы оболочке, которая сразу закончилась); останавливай по нему: "
+        "taskkill /PID <pid> /T /F на Windows, kill <pid> на Linux и macOS.",
+        "- Pid не знаешь — найди по заголовку окна или командной строке, а не по имени: "
+        "tasklist /V /FI \"WINDOWTITLE eq Шахматы*\"; powershell -NoProfile -Command "
+        "\"Get-CimInstance Win32_Process | Where-Object CommandLine -like '*chess_app*' | "
+        "Select ProcessId,CommandLine\"; ps -eo pid,args | grep chess_app. "
+        "Свой PID из списка всегда пропускай.",
+        "- Сузить можно и сразу: taskkill /F /FI \"WINDOWTITLE eq Шахматы*\", pkill -f chess_app.py.",
         "",
         "# Помощь себе: кого звать",
         "",

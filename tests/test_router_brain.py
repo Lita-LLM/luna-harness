@@ -24,6 +24,7 @@ def make_router(tmp: Path) -> Router:
     settings.set("model.provider", "fake")
     settings.set("model.kind", "fake")
     settings.set("model.main", "fake:echo")
+    settings.set("net.retry_delay_s", 0)  # пять попыток с паузами — это 45 с сна
     secrets = Secrets(tmp / "secrets.json")
     providers = {"fake": ProviderConfig("fake", "fake", "", None)}
     return Router(settings, secrets, providers=providers)
@@ -141,6 +142,107 @@ class RouterTest(unittest.TestCase):
         models = self.router.fetch_models("fake")
         self.assertIn("echo", models)
         self.assertIn("script", models)
+
+
+class RetryAndQueueTest(unittest.TestCase):
+    """Пять попыток до падения и режим «по одному запросу» к провайдеру."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="luna-router-q-"))
+        self.router = make_router(self.tmp)
+
+    def _ok(self, model):
+        from luna.router.types import ChatResult, Usage
+
+        return ChatResult(text="ok", model=model, usage=Usage(0, 0))
+
+    def test_five_attempts_by_default_and_busy_400_is_retried(self):
+        from luna.net.http_client import HttpError
+
+        calls = {"n": 0}
+
+        def busy(cfg, model, messages, tools, emit, role="main"):
+            calls["n"] += 1
+            raise HttpError(400, '{"error": "Too many concurrent requests for this key"}')
+
+        self.router._chat_once = busy
+        seen = []
+        with self.assertRaises(HttpError):
+            self.router.chat([], None, on_event=lambda k, t: seen.append(k))
+        self.assertEqual(calls["n"], 5)
+        self.assertEqual(seen.count("retry"), 4)
+
+    def _peak(self, threads: int = 3) -> int:
+        import threading
+        import time
+
+        state = {"now": 0, "peak": 0}
+        lock = threading.Lock()
+
+        def slow(cfg, model, messages, tools, emit, role="main"):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.15)
+            with lock:
+                state["now"] -= 1
+            return self._ok(model)
+
+        self.router._chat_once = slow
+        workers = [threading.Thread(target=self.router.chat, args=([], None)) for _ in range(threads)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(10)
+        return state["peak"]
+
+    def test_parallel_by_default(self):
+        self.assertGreater(self._peak(), 1)
+
+    def test_one_at_a_time_from_settings(self):
+        self.router.settings.set("net.max_parallel", 1)
+        self.assertEqual(self._peak(), 1)
+
+    def test_one_at_a_time_from_provider_entry(self):
+        from luna.router.providers import ProviderEntry
+
+        self.router.registry.upsert(ProviderEntry(name="fake", parallel=1))
+        self.assertEqual(self._peak(), 1)
+        self.assertEqual(self.router.parallel_limit(ProviderConfig("fake", "fake", "")), 1)
+
+    def test_cancel_while_waiting_in_queue(self):
+        import threading
+
+        from luna.core.errors import HumanError
+
+        self.router.settings.set("net.max_parallel", 1)
+        release = threading.Event()
+        entered = threading.Event()
+
+        def hold(cfg, model, messages, tools, emit, role="main"):
+            entered.set()
+            release.wait(5)
+            return self._ok(model)
+
+        self.router._chat_once = hold
+        first = threading.Thread(target=self.router.chat, args=([], None))
+        first.start()
+        self.assertTrue(entered.wait(5))  # первый занял очередь — второй точно ждёт
+        errors = []
+
+        def second():
+            try:
+                self.router.chat([], None)
+            except HumanError as exc:
+                errors.append(exc.code)
+
+        waiter = threading.Thread(target=second)
+        waiter.start()
+        threading.Timer(0.3, self.router.cancel_active).start()
+        waiter.join(5)
+        release.set()
+        first.join(5)
+        self.assertEqual(errors, ["cancelled"])
 
 
 if __name__ == "__main__":

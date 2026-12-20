@@ -38,6 +38,9 @@ class ProviderEntry:
     needs_key: bool | None = None
     checked_at: float = 0.0
     added_at: float = 0.0
+    # Сколько запросов сразу: 0 — без ограничений (или общее net.max_parallel),
+    # 1 — по одному, для провайдеров, что не дают два одновременно.
+    parallel: int = 0
 
     @classmethod
     def from_dict(cls, data: dict) -> "ProviderEntry":
@@ -48,6 +51,10 @@ class ProviderEntry:
             entry.kind = "openai"
         if not isinstance(entry.models, list):
             entry.models = []
+        try:
+            entry.parallel = max(0, int(entry.parallel or 0))
+        except (TypeError, ValueError):
+            entry.parallel = 0
         return entry
 
 

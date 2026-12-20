@@ -81,9 +81,19 @@ echo "  Python: $("$PY" --version 2>&1) ($PY)"
 
 BASH_PATH="$(command -v bash)"
 mkdir -p "$BIN_DIR" || fail "Не удалось создать папку $BIN_DIR" "Проверь права на домашний каталог."
+# Без exec: Луну убили насмерть (kill -9) — сама она терминал не вернёт, а
+# лаунчер переживёт и вернёт режимы tty и выключит мышь. Пара ?1049h/?1049l
+# выводит из альтернативного экрана и безвредна вне его.
 cat > "$LAUNCHER" <<EOF
 #!$BASH_PATH
-exec "$PY" -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from luna.__main__ import main; sys.exit(main())' "$HERE" "\$@"
+saved=\$(stty -g < /dev/tty 2>/dev/null)
+"$PY" -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from luna.__main__ import main; sys.exit(main())' "$HERE" "\$@"
+rc=\$?
+if [ "\$rc" -ne 0 ]; then
+  { [ -n "\$saved" ] && stty "\$saved" < /dev/tty
+    printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[0m\033[?25h\033[?1049h\033[?1049l' > /dev/tty; } 2>/dev/null
+fi
+exit "\$rc"
 EOF
 chmod +x "$LAUNCHER" || fail "Не удалось сделать лаунчер исполняемым: $LAUNCHER" "Проверь права на папку $BIN_DIR."
 echo "  ✓ Команда: $LAUNCHER"

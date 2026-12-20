@@ -126,6 +126,17 @@ class Pult:
             return "своя сеть"
         return "облако"
 
+    def _parallel_title(self, entry) -> str:
+        own = int(getattr(entry, "parallel", 0) or 0)
+        if own == 1:
+            return "по одному"
+        if own > 1:
+            return "не больше " + str(own) + " сразу"
+        common = int(self.settings.get("net.max_parallel", 0) or 0)
+        if common > 0:
+            return "как в net.max_parallel (" + str(common) + " сразу)"
+        return "параллельно"
+
     def _detail(self, entry) -> str:
         bits = [entry.base_url or "адрес не задан", entry.kind, self._where(entry)]
         bits.append("ключ есть" if self._has_key(entry.name) else "без ключа")
@@ -136,6 +147,10 @@ class Pult:
             bits.append("моделей " + str(len(models)))
         if not entry.enabled:
             bits.append("выключен")
+        if getattr(entry, "parallel", 0) == 1:
+            bits.append("по одному запросу")
+        elif getattr(entry, "parallel", 0) > 1:
+            bits.append("не больше " + str(entry.parallel) + " запросов сразу")
         if entry.origin == "settings":
             bits.append("из старых настроек")
         return " · ".join(bits)
@@ -205,6 +220,9 @@ class Pult:
             PickerItem(key="default",
                        title=("★ По умолчанию" if entry.name == default else "Сделать по умолчанию"),
                        detail="модели без «провайдер:» идут сюда"),
+            PickerItem(key="parallel", title="Запросы: " + self._parallel_title(entry),
+                       detail="Enter — переключить; «по одному» — если провайдер не даёт "
+                              "два запроса сразу (ассистенты, рой и пересказ мыслей ждут очереди)"),
             PickerItem(key="toggle", title="Выключить" if entry.enabled else "Включить"),
             PickerItem(key="delete", title="Удалить из пульта",
                        detail="ключ в сейфе остаётся, пока не удалишь его отдельно"),
@@ -431,6 +449,13 @@ class Pult:
             self._materialize(entry)
             self.settings.set("model.provider", entry.name)
             self._note("Провайдер по умолчанию: " + entry.name)
+            self._refresh()
+        elif key == "parallel":
+            entry = self._materialize(entry)
+            entry.parallel = 0 if entry.parallel else 1
+            self.registry().upsert(entry)
+            self._note("Провайдер " + entry.name + ": запросы "
+                       + self._parallel_title(entry) + ".")
             self._refresh()
         elif key == "toggle":
             entry = self._materialize(entry)

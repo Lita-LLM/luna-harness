@@ -7,11 +7,20 @@ from ..net.http_client import HttpError
 
 RETRYABLE = {408, 409, 425, 429, 500, 502, 503, 504, 529}
 
+# Отказ «занято, приходи позже» не всегда приходит кодом 429: провайдеры,
+# что не дают два запроса сразу, отвечают и 400/403 со словами об этом.
+_BUSY_WORDS = ("concurren", "too many requests", "rate limit", "rate_limit", "ratelimit",
+               "overloaded", "server is busy", "model is busy", "at capacity",
+               "temporarily unavailable", "одновремен", "слишком много запросов")
+
 
 def is_retryable(exc: BaseException) -> bool:
     """Временная ли ошибка (имеет смысл запасная модель или повтор)."""
     if isinstance(exc, HttpError):
-        return exc.http_status in RETRYABLE
+        if exc.http_status in RETRYABLE:
+            return True
+        body = (exc.body or "").lower()
+        return 400 <= exc.http_status < 500 and any(w in body for w in _BUSY_WORDS)
     # Обрыв сети http-клиент заворачивает в HumanError с кодом network
     # (статус 502) — это и есть «сеть оборвалась», чинится повтором.
     if getattr(exc, "code", "") == "network":
@@ -60,7 +69,8 @@ def is_image_suspect(exc: BaseException) -> bool:
     """
     if not isinstance(exc, HttpError) or not 400 <= exc.http_status < 500:
         return False
-    return exc.http_status not in _NOT_IMAGE_STATUS and not is_context_overflow(exc)
+    return (exc.http_status not in _NOT_IMAGE_STATUS and not is_context_overflow(exc)
+            and not is_retryable(exc))
 
 
 def is_blind_model(exc: BaseException) -> bool:

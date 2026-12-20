@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 
@@ -37,6 +38,63 @@ KNOWN_PROVIDERS = {
 }
 
 LOCAL_PROVIDERS = {"ollama", "lmstudio", "llamacpp"}
+
+GATE_POLL_SEC = 0.2  # как часто ждущий очереди проверяет отмену (Esc)
+GATE_NOTICE_SEC = 1.0  # ждём дольше — показываем в ленте, что стоим в очереди
+MAX_RETRY_WAIT_S = 60
+
+
+class _Gate:
+    """Очередь к одному провайдеру: не больше limit запросов сразу.
+
+    Не Semaphore: предел меняют на лету (пульт, настройки), а занятые
+    места считаются всегда — включили «по одному» посреди работы роя,
+    и уже идущие запросы честно учтены. Повторный вход того же потока
+    не ждёт: вложенный вызов внутри своего же запроса иначе ждал бы сам себя.
+    """
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.busy = 0
+        self.mine = threading.local()
+
+    def enter(self, limit, cancelled, on_wait=None) -> bool:
+        depth = getattr(self.mine, "depth", 0)
+        with self.cond:
+            if depth == 0:
+                started = time.monotonic()
+                told = False
+                while 0 < limit() <= self.busy:
+                    if cancelled():
+                        return False
+                    if not told and on_wait is not None \
+                            and time.monotonic() - started >= GATE_NOTICE_SEC:
+                        told = True
+                        on_wait()
+                    self.cond.wait(GATE_POLL_SEC)
+            self.busy += 1
+        self.mine.depth = depth + 1
+        return True
+
+    def leave(self) -> None:
+        self.mine.depth = max(0, getattr(self.mine, "depth", 1) - 1)
+        with self.cond:
+            self.busy = max(0, self.busy - 1)
+            self.cond.notify_all()
+
+
+# Очереди общие на процесс: роутеров много (чат, ассистенты, рой, пульт),
+# а провайдер, который не даёт два запроса сразу, у всех один.
+_GATES: dict = {}
+_GATES_LOCK = threading.Lock()
+
+
+def _gate_for(key: str) -> _Gate:
+    with _GATES_LOCK:
+        gate = _GATES.get(key)
+        if gate is None:
+            gate = _GATES[key] = _Gate()
+        return gate
 
 
 @dataclass
@@ -203,10 +261,63 @@ class Router:
             textcalls.rescue(result, tools)
         return result
 
+    def parallel_limit(self, cfg: ProviderConfig) -> int:
+        """Сколько запросов к провайдеру сразу: своё у провайдера в пульте,
+        иначе общее net.max_parallel; 0 — без ограничений."""
+        entry = None
+        try:
+            entry = self.registry.get(cfg.name) if cfg.name else None
+        except Exception:  # noqa: BLE001 — битый реестр не роняет запрос
+            entry = None
+        own = int(getattr(entry, "parallel", 0) or 0) if entry is not None else 0
+        if own > 0:
+            return own
+        if self.settings is None:
+            return 0
+        try:
+            return max(0, int(self.settings.get("net.max_parallel", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _chat_gated(self, cfg: ProviderConfig, model: str, messages, tools, emit,
+                    role: str, cancelled) -> ChatResult:
+        """Запрос через очередь провайдера (режим «по одному»)."""
+        # Один сервер — одна очередь, как бы его ни назвали в ссылках.
+        gate = _gate_for((cfg.base_url or "").rstrip("/").lower() or cfg.name or "?")
+
+        def on_wait() -> None:
+            emit("retry", "Провайдер " + (cfg.name or "?") + " принимает запросы по "
+                 + str(self.parallel_limit(cfg)) + " — жду, пока освободится.")
+
+        if not gate.enter(lambda: self.parallel_limit(cfg), cancelled, on_wait):
+            raise HumanError("cancelled", "Запрос отменён", "")
+        try:
+            return self._chat_once(cfg, model, messages, tools, emit, role=role)
+        finally:
+            gate.leave()
+
+    def _pause(self, seconds: float, cancelled) -> bool:
+        """Пауза перед повтором ломтями: Esc обрывает её сразу, а не через
+        минуту. True — пока ждали, ход отменили."""
+        left = float(seconds)
+        while left > 0:
+            if cancelled():
+                return True
+            step = min(GATE_POLL_SEC, left)
+            self._sleep(step)
+            left -= step
+        return cancelled()
+
     def chat(self, messages, tools=None, *, role: str = "main", ref: str = "",
              on_event=None) -> ChatResult:
         """Один запрос модели роли (или явной ссылки) со стримом и запасными."""
         emit = on_event or (lambda kind, text: None)
+        gen_probe = getattr(self.http, "cancel_generation", None)
+        gen0 = gen_probe() if callable(gen_probe) else None
+
+        def cancelled() -> bool:
+            return gen0 is not None and gen_probe() != gen0
+
         primary = ref or self.role_ref(role)
         chain = [primary]
         if self.settings is not None:
@@ -221,27 +332,31 @@ class Router:
             attempts = 1
             delay = 0
             if self.settings is not None:
-                attempts = max(1, int(self.settings.get("net.retry_attempts", 3) or 3))
+                attempts = max(1, int(self.settings.get("net.retry_attempts", 5) or 5))
                 delay = max(0, int(self.settings.get("net.retry_delay_s", 3) or 0))
             for attempt in range(attempts):
                 try:
-                    result = self._chat_once(cfg, model, messages, tools, emit, role=role)
+                    result = self._chat_gated(cfg, model, messages, tools, emit, role,
+                                              cancelled)
                     result.model = candidate
                     return result
                 except Exception as exc:  # noqa: BLE001 — решает классификация ниже
                     last_exc = exc
-                    if not is_retryable(exc):
+                    if not is_retryable(exc) or cancelled():
                         raise
                     if attempt + 1 < attempts:
                         # Автоповтор с обратным отсчётом вместо падения
                         # хода (ЗАДАЧА-20): пауза видна в ленте событием
                         # retry, сон — через self._sleep (тесты подменяют).
-                        wait = delay * (2 ** attempt)
+                        # Потолок паузы — минута: при большой своей задержке
+                        # удвоение иначе уводит в долгие минуты тишины.
+                        wait = min(delay * (2 ** attempt), MAX_RETRY_WAIT_S)
                         emit("retry", "Сеть или провайдер недоступны ("
                              + str(exc)[:80] + "). Повтор через "
                              + str(wait) + " с — попытка "
                              + str(attempt + 2) + " из " + str(attempts) + ".")
-                        self._sleep(wait)
+                        if self._pause(wait, cancelled):
+                            raise
                         continue
                     break  # попытки кончились — дальше запасная модель
         if last_exc is not None:

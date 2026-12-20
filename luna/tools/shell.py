@@ -303,6 +303,13 @@ def _bash(ctx, args) -> ToolResult:
     command = args.get("command", "")
     if not command.strip():
         return ToolResult(False, "Пустая команда.")
+    guard_on = ctx.settings.get("tools.bash_self_guard", True) if ctx.settings else True
+    if guard_on and getattr(ctx, "cage", None) is None:  # в контейнере клетки Луны нет
+        from .selfkill import refusal, self_kill_target
+
+        target = self_kill_target(command)
+        if target:
+            return ToolResult(False, refusal(target))
     cage = getattr(ctx, "cage", None)
     if cage is not None and cage.bash != "sandbox":
         return ToolResult(False, "клетка: bash не выдан (bash: off).")

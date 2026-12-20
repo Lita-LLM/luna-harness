@@ -226,7 +226,12 @@ class Terminal:
             self._cleanup()
             raise SystemExit(128 + signum)
 
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        sigs = [signal.SIGTERM, signal.SIGINT]
+        if hasattr(signal, "SIGBREAK"):
+            # Ctrl+Break на Windows по умолчанию убивает Python без finally и
+            # atexit — терминал оставался с мышью и альтернативным экраном.
+            sigs.append(signal.SIGBREAK)
+        for sig in sigs:
             try:
                 self._old_handlers[sig] = signal.signal(sig, handler)
             except (ValueError, OSError):

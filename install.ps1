@@ -172,7 +172,16 @@ if ($OemCp -and $OemCp -ne 65001) {
     try { $cmdEncoding = [System.Text.Encoding]::GetEncoding($OemCp) } catch {}
 }
 $code = "import sys; sys.path.insert(0, sys.argv.pop(1)); from luna.__main__ import main; sys.exit(main())"
-$launcherText = "@echo off`r`n`"$(ConvertTo-CmdPath $Python)`" -c `"$code`" `"$(ConvertTo-CmdPath $Here)`" %*`r`n"
+# Луну убили насмерть (taskkill /F) — сама она терминал не вернёт: мышь осталась
+# бы включённой, и оболочка печатала бы координаты курсора. Лаунчер — cmd, а не
+# python, поэтому переживает такое убийство и выключает мышь сам. Пара
+# ?1049h/?1049l выводит из альтернативного экрана и безвредна вне его.
+$e = [char]27
+$termReset = "$($e)[?1000l$($e)[?1002l$($e)[?1003l$($e)[?1006l$($e)[?2004l$($e)[0m$($e)[?25h$($e)[?1049h$($e)[?1049l"
+$launcherText = "@echo off`r`nsetlocal`r`n`"$(ConvertTo-CmdPath $Python)`" -c `"$code`" `"$(ConvertTo-CmdPath $Here)`" %*`r`n" +
+    "set `"LUNA_RC=%ERRORLEVEL%`"`r`n" +
+    "if not `"%LUNA_RC%`"==`"0`" <nul set /p `"=$termReset`" >CON 2>nul`r`n" +
+    "exit /b %LUNA_RC%`r`n"
 [System.IO.File]::WriteAllText($Launcher, $launcherText, $cmdEncoding)
 Write-Host "  ✓ Команда: $Launcher"
 

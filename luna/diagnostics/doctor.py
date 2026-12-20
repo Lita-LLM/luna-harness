@@ -141,6 +141,14 @@ def run_doctor() -> int:
             add(_WARN, "Команда luna",
                 f"установлена: {launcher} — но папка не в PATH: "
                 "запускай полным путём или добавь папку в PATH")
+        try:
+            fresh = b"1003l" in launcher.read_bytes()
+        except OSError:
+            fresh = True
+        if not fresh:
+            add(_WARN, "Лаунчер luna",
+                "старый: если Луну убьют насмерть, терминал останется с включённой "
+                "мышью — перезапусти установку (install.bat / install.sh), она обновит лаунчер")
     else:
         add(_WARN, "Команда luna",
             "не установлена — запусти install.sh (Linux, macOS, Termux) "

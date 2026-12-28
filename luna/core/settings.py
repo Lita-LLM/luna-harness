@@ -92,7 +92,8 @@ _f("vision.max_edge", "int", 2000, "Длинная сторона картинк
 _f("vision.max_mb", "float", 3.75, "Предел картинки, МБ: больше — ужать (провайдеры режут ~5 МБ base64)")
 _f("vision.keep_last", "int", 20, "Сколько последних картинок истории слать модели; старые — пометкой (0 — все)")
 _f("model.fallbacks", "str", "", "Запасные модели через запятую, если главная упала с ошибкой")
-_f("model.context_tokens", "int", 128000, "Размер контекста главной модели, токенов: процент заполнения и порог прилива (само окно задаёт сервер модели)")
+_f("model.context_tokens", "int", 0, "Окно главной модели, токенов: 0 — Луна узнаёт сама (список моделей провайдера и отказы сервера), число — задать вручную")
+_f("model.context_probe", "bool", True, "Не верить заявленному окну на слово: пока сервер ни разу не отказал, не сжимать заранее; отказал — сжать и повторить")
 _f("model.timeout_s", "int", 300, "Сколько ждать, пока провайдер молчит (долгий префилл большого контекста), секунд")
 _f("model.price_in", "float", 0.0, "Цена главной модели за миллион входных токенов (0 — не считаем)")
 _f("model.price_out", "float", 0.0, "Цена главной модели за миллион выходных токенов (0 — не считаем)")
@@ -154,7 +155,7 @@ _f("agents.max_depth", "int", 1, "Глубина поколений спутни
 _f("agents.session_budget_usd", "float", 5.0, "Общий кошелёк сессии на всех агентов-детей, USD (0 — без лимита, траты всё равно считаются)")
 _f("agents.max_children", "int", 8, "Сколько детей одновременно может держать один хозяин")
 _f("agents.assistant_role", "str", "fast", "Роль модели ассистентов по умолчанию (main/fast/guard/vision)")
-_f("agents.max_steps", "int", 30, "Шагов на ход ребёнка: дети работают без присмотра, потому потолок есть (0 — как у хозяина, agent.max_steps)")
+_f("agents.max_steps", "int", 0, "Потолок шагов на ход ребёнка-агента (0 — как у хозяина, agent.max_steps: по умолчанию без потолка; от зацикливания — защита от повторов)")
 
 # Команды и тайлы (веха 2, ЗАДАЧА-16): статус-строка, детали ленты,
 # vim-режим ввода. Опись решений — docs/research/КОМАНДЫ.md.
@@ -346,7 +347,7 @@ _CAPABILITY_FLAGS = frozenset({"agents.enabled", "starfall.enabled", "web.enable
 # Потолки: проект может только опустить. True — 0 значит «без лимита».
 _UPPER_BOUNDS = {
     "agent.max_steps": True, "agents.max_depth": False, "agents.max_children": False,
-    "agents.max_steps": False, "agents.session_budget_usd": True,
+    "agents.max_steps": True, "agents.session_budget_usd": True,
     "starfall.max_cells": False, "starfall.max_parallel": False,
     "starfall.budget_usd": True, "starfall.ttl_s": False, "starfall.max_attempts": False,
     "starfall.sandbox_memory_mb": False, "starfall.sandbox_processes": False,

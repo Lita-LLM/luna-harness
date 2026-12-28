@@ -19,6 +19,7 @@ from pathlib import Path
 from ..core import images
 from ..core.secrets import redact, redact_obj
 from ..guard.policy import Guard, denied_text
+from ..router.window import WindowBook
 from ..tools.registry import WRITE_TOOLS, ToolContext, build_registry, truncate_output
 from .prompt import build_system_prompt
 from .thinking import ThinkingSummarizer
@@ -100,6 +101,7 @@ class Agent:
         # Символов на токен — подстраивается по настоящему usage; нужен для
         # оценки, когда usage нет (прерванный стрим, загрузка, откат, сжатие).
         self._chars_per_token = 3.5
+        self._windows = WindowBook(settings)
         self._turn_marks: list = []
         self._redo_stack: list = []
         self._compact_pending: str | None = None
@@ -437,27 +439,70 @@ class Agent:
     def _usage_event(self, result) -> None:
         self._total_in += result.usage.input
         self._total_out += result.usage.output
-        context_tokens = 128000
         price_in = 0.0
         price_out = 0.0
         if self.settings is not None:
-            context_tokens = int(self.settings.get("model.context_tokens", 128000) or 128000)
             price_in = float(self.settings.get("model.price_in", 0.0) or 0.0)
             price_out = float(self.settings.get("model.price_out", 0.0) or 0.0)
         cost = (self._total_in * price_in + self._total_out * price_out) / 1_000_000.0
+        ref = result.model or self._main_ref()
+        key = self._window_key(ref)
+        self._learn_listed(key, ref)
+        chars = self._history_chars()
         if result.usage.input > 0:
-            pct = min(100.0, 100.0 * result.usage.input / context_tokens) if context_tokens else 0.0
-            chars = self._history_chars()
             if chars:
                 self._chars_per_token = max(1.0, min(8.0, chars / result.usage.input))
+            grown = self._windows.accepted(key, result.usage.input, chars)
+            if grown:
+                self.publish({"type": "notice", "level": "info",
+                              "text": "Модель приняла " + str(result.usage.input) +
+                                      " токенов — больше заявленного. Окно считаю " +
+                                      str(grown) + "."})
+            window = self._windows.window(key)
+            pct = min(100.0, 100.0 * result.usage.input / window)
         else:
             # Прерванный стрим и часть провайдеров не отдают usage — ноль
             # был бы враньём, лучше оценка по длине истории.
+            window = self._windows.window(key)
             pct = self._estimate_pct()
         self._context_pct = pct
         self.publish({"type": "usage", "model": result.model or self._model_label(),
                       "input": result.usage.input, "output": result.usage.output,
-                      "cost": round(cost, 6), "context_pct": round(pct, 2)})
+                      "cost": round(cost, 6), "context_pct": round(pct, 2),
+                      "window": window})
+
+    def _window_key(self, ref: str) -> str:
+        """Ключ модели в памяти об окнах; пусто — роутер его не даёт."""
+        probe = getattr(self.router, "window_key", None)
+        if not callable(probe) or not ref:
+            return ""
+        try:
+            key, local = probe(ref)
+        except Exception:  # noqa: BLE001 — модель не настроена: окно по настройке
+            return ""
+        if local:
+            self._windows.mute(key)
+        return key
+
+    def _window(self) -> int:
+        return self._windows.window(self._window_key(self._main_ref()))
+
+    def _learn_listed(self, key: str, ref: str) -> None:
+        """Раз в сутки спросить провайдера, какое у модели окно."""
+        fetch = getattr(self.router, "model_window", None)
+        if not callable(fetch) or not self._windows.needs_list(key):
+            return
+        try:
+            tokens = int(fetch(ref) or 0)
+        except Exception:  # noqa: BLE001 — списка нет: живём с цифрой по умолчанию
+            tokens = 0
+        before = self._windows.window(key)
+        self._windows.set_listed(key, tokens)
+        after = self._windows.window(key)
+        if after != before:
+            self.publish({"type": "notice", "level": "info",
+                          "text": "Окно модели — " + str(after) +
+                                  " токенов (по списку провайдера)."})
 
     def _history_chars(self) -> int:
         from .compact import history_chars
@@ -465,11 +510,8 @@ class Agent:
         return history_chars(self._history)
 
     def _estimate_pct(self) -> float:
-        window = 128000
-        if self.settings is not None:
-            window = int(self.settings.get("model.context_tokens", 128000) or 128000)
         tokens = self._history_chars() / self._chars_per_token
-        return min(100.0, 100.0 * tokens / window) if window else 0.0
+        return min(100.0, 100.0 * tokens / self._window())
 
     def publish_context(self) -> None:
         """Оценка заполнения контекста — экрану, без вызова модели."""
@@ -996,6 +1038,55 @@ class Agent:
         return str(role_ref("main") or "") if callable(role_ref) else ""
 
     def _model_chat(self, messages, tools, *, on_event=None):
+        """Вызов главной модели; не влезло в окно — ужать историю и повторить."""
+        from ..router.errors import is_context_overflow
+
+        for attempt in range(3):
+            try:
+                return self._model_call(messages, tools, on_event=on_event)
+            except Exception as exc:
+                if self._interrupt.is_set() or not is_context_overflow(exc):
+                    raise
+                own = messages is self._history
+                self._learn_overflow(exc)
+                if attempt == 2 or not own or not self._shrink(attempt):
+                    self.publish({"type": "notice", "level": "warn",
+                                  "text": "Ужимать контекст больше нечего: начни новую "
+                                          "сессию или возьми модель с окном побольше."})
+                    raise
+                messages = self._history
+
+    def _learn_overflow(self, exc) -> None:
+        key = self._window_key(self._main_ref())
+        text = "Не влезло в окно модели"
+        if key:
+            estimate = int(self._history_chars() / self._chars_per_token)
+            window = self._windows.refused(key, str(getattr(exc, "body", "") or exc), estimate)
+            text += " (≈" + str(window) + " токенов)"
+            if self._windows.manual() > window:
+                text += "; настройка model.context_tokens больше настоящего окна — поставь 0"
+        self.publish({"type": "notice", "level": "warn",
+                      "text": text + ". Ужимаю историю и повторяю."})
+
+    def _shrink(self, attempt: int) -> bool:
+        """Освободить место посреди хода: сперва «прилив», потом старые выводы."""
+        if self.settings is not None and not self.settings.get("compact.enabled", True):
+            return False
+        from .compact import history_chars, prune_tool_outputs
+
+        before = history_chars(self._history)
+        if attempt == 0:
+            self._do_compact("", quiet=True)
+            if history_chars(self._history) < before * 0.8:
+                return True
+        history, freed = prune_tool_outputs(self._history, keep=3 if attempt == 0 else 0)
+        if freed:
+            self._history = history
+            self.publish({"type": "notice", "level": "info",
+                          "text": "Убрала из контекста старые выводы тулов."})
+        return history_chars(self._history) < before
+
+    def _model_call(self, messages, tools, *, on_event=None):
         """Вызов главной модели с картинками по её зрению.
 
         Отказ провайдера из-за картинки не роняет ход: модель помечается
@@ -1013,6 +1104,9 @@ class Agent:
             if (self._interrupt.is_set() or not has_images(view) or not is_image_suspect(exc)
                     or vision.mode() != "auto"):
                 raise
+            if self._main_ref() != ref:
+                # Модель сменили посреди запроса: картинки собраны не под неё.
+                return self._model_call(messages, tools, on_event=on_event)
             explicit = is_image_refusal(exc)
             body = str(getattr(exc, "body", "") or exc)
             vision.mark_blind(ref, persist=is_blind_model(exc), why=body)
@@ -1428,6 +1522,8 @@ class Agent:
                 return
             if self.settings is None or not self.settings.get("compact.enabled", True):
                 return
+            if self._windows.probing(self._window_key(self._main_ref())):
+                return  # цифру окна проверит жизнь: перерастём — сервер скажет
             threshold = int(self.settings.get("compact.threshold_pct", 80) or 80)
             if self._context_pct >= threshold:
                 self._compact_warned = False
@@ -1459,7 +1555,7 @@ class Agent:
         self._do_compact(hint)
         return None
 
-    def _do_compact(self, hint: str) -> None:
+    def _do_compact(self, hint: str, quiet: bool = False) -> None:
         if self.settings is not None and not self.settings.get("compact.enabled", True):
             self.publish({"type": "notice", "level": "info",
                           "text": "Сжатие выключено настройкой compact.enabled."})
@@ -1489,6 +1585,8 @@ class Agent:
             return
         if outcome is None:
             self.publish({"type": "context.compact_end"})
+            if quiet:
+                return
             self.publish({"type": "notice", "level": "info",
                           "text": "Сжимать пока нечего: история короткая."})
             return

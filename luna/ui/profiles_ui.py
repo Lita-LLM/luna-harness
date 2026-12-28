@@ -107,7 +107,7 @@ class ProfilesUI:
             self.app._add(Entry("notice", text="Профиля «" + name + "» нет. Есть: " + names))
             return
         added = P.apply(prof, self.app.settings, self.registry())
-        text = "Профиль «" + name + "»: " + P.describe(prof) + " — со следующего хода."
+        text = "Профиль «" + name + "»: " + P.describe(prof) + " — со следующего запроса."
         if added:
             text += " Вернул в реестр провайдеров: " + ", ".join(added) + \
                 " (ключи — в /pult, если нужны)."

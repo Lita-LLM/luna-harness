@@ -56,6 +56,7 @@ class PanelData:
     def __init__(self):
         self.model = ""
         self.context_pct = 0
+        self.context_window = 0
         self.cost = 0.0
         self.tokens_in = 0
         self.tokens_out = 0
@@ -155,6 +156,8 @@ class PanelData:
             self.cost = float(ev.get("cost") or 0.0)
         if ev.get("context_pct") is not None:
             self.context_pct = int(round(float(ev.get("context_pct") or 0)))
+        if ev.get("window"):
+            self.context_window = int(ev["window"])
 
     def _on_tool_call(self, ev: dict) -> None:
         name = str(ev.get("name", ""))

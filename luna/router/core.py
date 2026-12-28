@@ -16,8 +16,9 @@ from ..core.errors import HumanError
 from ..net.http_client import HttpClient
 from . import effort as effort_mod
 from .adapters import adapter_for
-from .errors import is_retryable
+from .errors import is_context_overflow, is_retryable
 from .types import ChatResult
+from .window import listed_window
 
 DEFAULT_BASE = {
     "openai": "https://api.openai.com/v1",
@@ -240,13 +241,15 @@ class Router:
         lines = self.http.stream_lines(url, body, adapter.headers(cfg.api_key), timeout=wait)
         try:
             result = adapter.parse_stream(lines, model, emit)
-        except Exception:
+        except Exception as exc:
             # Стрим умер от ОТМЕНЫ (Esc/стоп роя), а не от ошибки: полный
             # запрос без стрима не отменяется ничем и висит до таймаута —
             # на Windows красный CI ЗАДАЧИ-21 поймал рой, висевший в таком
             # fallback дольше 5 с после остановки. Честно пробрасываем.
             if gen0 is not None and gen_probe() != gen0:
                 raise
+            if is_context_overflow(exc):
+                raise  # тот же запрос без стрима тоже не влезет
             # Стрим мог не поддерживаться провайдером: пробуем одним ответом.
             data = self.http.post_json(url if cfg.kind != "gemini" else adapter.full_url(model),
                                        adapter.body(model, messages, tools, False,
@@ -319,51 +322,93 @@ class Router:
             return gen0 is not None and gen_probe() != gen0
 
         primary = ref or self.role_ref(role)
-        chain = [primary]
-        if self.settings is not None:
-            fallbacks = self.settings.get("model.fallbacks", "") or ""
-            for item in fallbacks.split(","):
-                item = item.strip()
-                if item and item not in chain:
-                    chain.append(item)
-        last_exc: BaseException | None = None
-        for candidate in chain:
-            cfg, model = self.resolve(candidate)
-            attempts = 1
-            delay = 0
+
+        def switched() -> bool:
+            # Модель роли сменили, пока шёл запрос или пауза (/models):
+            # долбить старую дальше незачем. Явную ссылку не трогаем.
+            return not ref and self.role_ref(role) != primary
+
+        while True:
+            chain = [primary]
             if self.settings is not None:
-                attempts = max(1, int(self.settings.get("net.retry_attempts", 5) or 5))
-                delay = max(0, int(self.settings.get("net.retry_delay_s", 3) or 0))
-            for attempt in range(attempts):
-                try:
-                    result = self._chat_gated(cfg, model, messages, tools, emit, role,
-                                              cancelled)
-                    result.model = candidate
-                    return result
-                except Exception as exc:  # noqa: BLE001 — решает классификация ниже
-                    last_exc = exc
-                    if not is_retryable(exc) or cancelled():
-                        raise
-                    if attempt + 1 < attempts:
-                        # Автоповтор с обратным отсчётом вместо падения
-                        # хода (ЗАДАЧА-20): пауза видна в ленте событием
-                        # retry, сон — через self._sleep (тесты подменяют).
-                        # Потолок паузы — минута: при большой своей задержке
-                        # удвоение иначе уводит в долгие минуты тишины.
-                        wait = min(delay * (2 ** attempt), MAX_RETRY_WAIT_S)
-                        emit("retry", "Сеть или провайдер недоступны ("
-                             + str(exc)[:80] + "). Повтор через "
-                             + str(wait) + " с — попытка "
-                             + str(attempt + 2) + " из " + str(attempts) + ".")
-                        if self._pause(wait, cancelled):
+                fallbacks = self.settings.get("model.fallbacks", "") or ""
+                for item in fallbacks.split(","):
+                    item = item.strip()
+                    if item and item not in chain:
+                        chain.append(item)
+            last_exc: BaseException | None = None
+            for candidate in chain:
+                cfg, model = self.resolve(candidate)
+                attempts = 1
+                delay = 0
+                if self.settings is not None:
+                    attempts = max(1, int(self.settings.get("net.retry_attempts", 5) or 5))
+                    delay = max(0, int(self.settings.get("net.retry_delay_s", 3) or 0))
+                for attempt in range(attempts):
+                    try:
+                        result = self._chat_gated(cfg, model, messages, tools, emit, role,
+                                                  cancelled)
+                        result.model = candidate
+                        return result
+                    except Exception as exc:  # noqa: BLE001 — решает классификация ниже
+                        last_exc = exc
+                        if cancelled():
                             raise
-                        continue
-                    break  # попытки кончились — дальше запасная модель
-        if last_exc is not None:
-            raise last_exc
-        raise HumanError("model_not_set", "Модель не настроена", "Запусти luna setup.")
+                        if switched():
+                            break
+                        if not is_retryable(exc):
+                            raise
+                        if attempt + 1 < attempts:
+                            # Автоповтор с обратным отсчётом вместо падения
+                            # хода (ЗАДАЧА-20): пауза видна в ленте событием
+                            # retry, сон — через self._sleep (тесты подменяют).
+                            # Потолок паузы — минута: при большой своей задержке
+                            # удвоение иначе уводит в долгие минуты тишины.
+                            wait = min(delay * (2 ** attempt), MAX_RETRY_WAIT_S)
+                            emit("retry", "Сеть или провайдер недоступны ("
+                                 + str(exc)[:80] + "). Повтор через "
+                                 + str(wait) + " с — попытка "
+                                 + str(attempt + 2) + " из " + str(attempts) + ".")
+                            if self._pause(wait, lambda: cancelled() or switched()):
+                                if cancelled():
+                                    raise
+                                break
+                            continue
+                        break  # попытки кончились — дальше запасная модель
+                if switched():
+                    break
+            if switched():
+                primary = self.role_ref(role)
+                emit("retry", "Модель сменили — пробую " + primary + ".")
+                continue
+            if last_exc is not None:
+                raise last_exc
+            raise HumanError("model_not_set", "Модель не настроена", "Запусти luna setup.")
 
     # --- каталог ---
+
+    def window_key(self, ref: str) -> tuple[str, bool]:
+        """(ключ модели для памяти об окне, локальный ли сервер)."""
+        cfg, model = self.resolve(ref)
+        base = (cfg.base_url or "").rstrip("/").lower()
+        # Ollama и родня молча режут запрос под своё окно: отказа не будет.
+        local = cfg.name in LOCAL_PROVIDERS or ":11434" in base
+        return (base or cfg.name) + "|" + model, local
+
+    def model_window(self, ref: str) -> int:
+        """Окно модели по списку её провайдера; 0 — не сказал."""
+        cfg, model = self.resolve(ref)
+        if cfg.kind == "fake":
+            return 0
+        from ..core import newmoon
+
+        newmoon.gate(cfg.kind, cfg.base_url, model)
+        adapter = adapter_for(cfg.kind, cfg.base_url)
+        url = adapter.models_url()
+        # Эти двое отдают список страницами по несколько десятков.
+        url += {"anthropic": "?limit=1000", "gemini": "?pageSize=1000"}.get(cfg.kind, "")
+        data = self.http.get_json(url, adapter.headers(cfg.api_key), timeout=10.0)
+        return listed_window(data.get("data") or data.get("models") or [], model)
 
     def fetch_models(self, provider_name: str = "") -> list[str]:
         """Список моделей прямо из API провайдера (без чужих каталогов)."""

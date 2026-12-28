@@ -2,7 +2,7 @@
 
 Данные — лента экрана (app.entries) и PanelData: доли по видам записей,
 крупнейшие сообщения, кандидаты на сжатие. Токены — оценка: занятый объём
-(процент × размер окна из настройки model.context_tokens) делится между
+(процент × размер окна из события usage или настройки) делится между
 видами пропорционально символам. Честная оценка, не замер провайдера.
 """
 
@@ -63,8 +63,8 @@ class ContextPanel(PanelContent):
         data = panel_data(app)
         entries = list(getattr(app, "entries", []) or [])
         settings = getattr(app, "settings", None)
-        window = 0
-        if settings is not None:
+        window = data.context_window
+        if not window and settings is not None:
             try:
                 window = int(settings.get("model.context_tokens") or 0)
             except Exception:  # noqa: BLE001 — панель не роняет экран

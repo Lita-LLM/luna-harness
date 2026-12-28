@@ -104,7 +104,7 @@ class CellProfile:
     budget_tokens: int = 0
     can_spawn: bool = False
     mail: str = "tree"
-    steps: int = 4
+    steps: int = 0                 # потолок шагов ячейки; 0 — нет
     source: str = "builtin"
     path: str = ""
 
@@ -161,7 +161,7 @@ class CellProfile:
         else:
             prof.can_spawn = bool(raw_spawn)
         prof.mail = str(data.get("mail") or "tree")
-        prof.steps = int(data.get("steps") or 4)
+        prof.steps = int(data.get("steps") or 0)
         prof.source = str(data.get("source") or "session")
         return prof
 
@@ -238,7 +238,7 @@ def validate_profile(prof: CellProfile) -> CellProfile:
     if len(prof.prompt or "") > MAX_PROMPT:
         raise ValueError("промпт профиля длиннее " + str(MAX_PROMPT) + " знаков")
     prof.ttl_s = max(1.0, float(prof.ttl_s or 300))
-    prof.steps = max(1, int(prof.steps or 4))
+    prof.steps = max(0, int(prof.steps or 0))
     return prof
 
 

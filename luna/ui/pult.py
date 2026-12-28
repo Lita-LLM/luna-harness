@@ -481,7 +481,7 @@ class Pult:
             role = key[2:]
             ref = self.current + ":" + self.model
             self.settings.set("model." + role, ref)
-            self._note("Модель роли " + role + ": " + ref + " — со следующего хода.")
+            self._note("Модель роли " + role + ": " + ref + " — со следующего запроса.")
             self._show("provider")
         return True
 

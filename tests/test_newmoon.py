@@ -63,6 +63,7 @@ class GateTest(NewmoonCase):
         settings = Settings(home=home, cwd=home)
         settings.ephemeral = True
         settings.set("model.main", "tyomnyy:qwen")
+        settings.set("net.retry_attempts", 1)  # пять попыток с паузами — это минута сна
         return Router(settings, None, registry=reg)
 
     def test_bez_podtverzhdeniya_ni_odnogo_zaprosa(self):

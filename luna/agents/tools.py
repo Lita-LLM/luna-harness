@@ -20,7 +20,6 @@ from .host import SpawnError, host_for, identity_of
 from .mail import MailError
 
 _BUDGET_PROPS = {
-    "steps": {"type": "integer", "description": "Лимит шагов на ход"},
     "tokens": {"type": "integer", "description": "Личный лимит токенов (0 — нет)"},
     "usd": {"type": "number", "description": "Личный лимит денег, USD (0 — нет)"},
     "seconds": {"type": "number", "description": "Личный лимит времени, секунд (0 — нет)"},
@@ -35,7 +34,7 @@ def _host(ctx):
 
 
 def _budget_args(args: dict) -> dict:
-    return {"steps": int(args.get("steps") or 0), "tokens": int(args.get("tokens") or 0),
+    return {"tokens": int(args.get("tokens") or 0),
             "usd": float(args.get("usd") or 0.0), "seconds": float(args.get("seconds") or 0.0)}
 
 
@@ -178,7 +177,7 @@ def assistant_tool() -> Tool:
                     "action=run — дождаться сдачи; start — параллельно (wait=false), "
                     "result — забрать сводку по имени; list — кто был. Модель по "
                     "умолчанию — быстрая роль (agents.assistant_role), можно указать "
-                    "другую полем model. Бюджет: steps/tokens/usd/seconds + общий "
+                    "другую полем model. Бюджет: tokens/usd/seconds + общий "
                     "кошелёк сессии.",
         parameters={"type": "object", "properties": dict(
             {"action": {"type": "string", "enum": ["run", "start", "result", "list"]},

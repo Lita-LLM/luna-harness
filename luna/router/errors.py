@@ -16,6 +16,8 @@ _BUSY_WORDS = ("concurren", "too many requests", "rate limit", "rate_limit", "ra
 
 def is_retryable(exc: BaseException) -> bool:
     """Временная ли ошибка (имеет смысл запасная модель или повтор)."""
+    if is_context_overflow(exc):
+        return False  # тот же запрос не влезет и в пятый раз
     if isinstance(exc, HttpError):
         if exc.http_status in RETRYABLE:
             return True
@@ -30,12 +32,20 @@ def is_retryable(exc: BaseException) -> bool:
     return False
 
 
+_OVERFLOW_WORDS = ("context length", "context_length_exceeded", "maximum context", "context window",
+                   "context size", "context limit", "exceed_context", "prompt is too long",
+                   "input is too long", "too many tokens", "maximum number of tokens",
+                   "reduce the length of the messages")
+
+
 def is_context_overflow(exc: BaseException) -> bool:
     """Переполнение контекста по тексту ошибки провайдера."""
-    if isinstance(exc, HttpError):
-        body = exc.body.lower()
-        return "context length" in body or "maximum context" in body or "too many tokens" in body
-    return False
+    if not isinstance(exc, HttpError) or exc.http_status in (401, 402, 403, 404, 429):
+        return False
+    body = (exc.body or "").lower()
+    if "per minute" in body:  # это лимит частоты токенов, а не окно
+        return False
+    return any(word in body for word in _OVERFLOW_WORDS)
 
 
 # Слова, по которым отказ провайдера похож на «картинки не принимаю»

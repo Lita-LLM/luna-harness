@@ -1890,11 +1890,11 @@ class ChatApp:
             for other in ("fast", "guard", "vision"):
                 self.settings.set("model." + other, "")
             self._add(Entry("notice", text="Все роли: " + (ref or "(пусто)") +
-                            " — со следующего хода."))
+                            " — со следующего запроса."))
             return
         self.settings.set("model." + role, ref)
         self._add(Entry("notice", text="Модель роли " + role + ": "
-                        + (ref or "(как главная)") + " — со следующего хода."))
+                        + (ref or "(как главная)") + " — со следующего запроса."))
 
     def open_models_picker(self) -> None:
         """/model: роли выбиралкой; Enter — задать ссылку роли на лету."""
@@ -3227,7 +3227,7 @@ class ChatApp:
             return
         self.settings.set("model." + role, ref)
         self._add(Entry("notice", text="Модель роли " + role + ": " + ref
-                                       + " — со следующего хода."))
+                                       + " — со следующего запроса."))
 
     # --- мышление и усилие (ЗАДАЧА-19) ------------------------------------
 

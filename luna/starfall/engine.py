@@ -18,6 +18,7 @@ luna.agents.host.cell_guard_decision: вне профиля — отказ, а �
 
 from __future__ import annotations
 
+import itertools
 import json
 import queue
 import subprocess
@@ -285,12 +286,24 @@ class RouterCellRunner:
         total_in = total_out = 0
         endpoint = meta.get("endpoint") or ""
         endpoint_spec = meta.get("endpoint_spec") or None
-        for _step in range(max(1, profile.steps)):
+        begun, last_sig, same = time.monotonic(), "", 0
+        steps = itertools.count() if profile.steps <= 0 else range(profile.steps)
+        for _step in steps:
+            # Без потолка шагов ячейку держат время жизни и защита от
+            # повторов: присматривать за ней некому.
+            if time.monotonic() - begun > profile.ttl_s:
+                return "(время ячейки вышло)", total_in, total_out
             result = self._chat(profile, messages, specs, endpoint, endpoint_spec)
             total_in += result.usage.input
             total_out += result.usage.output
             if not result.tool_calls:
                 return result.text or "", total_in, total_out
+            sig = json.dumps([[c.name, c.arguments] for c in result.tool_calls],
+                             ensure_ascii=False, sort_keys=True, default=str)
+            same = same + 1 if sig == last_sig else 1
+            last_sig = sig
+            if same >= 3:
+                return "(ячейка зациклилась на одном и том же вызове)", total_in, total_out
             assistant = {"role": "assistant", "content": result.text,
                          "tool_calls": [{"id": c.id, "name": c.name,
                                          "arguments": c.arguments,

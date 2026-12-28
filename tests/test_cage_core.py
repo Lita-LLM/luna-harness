@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -426,7 +427,8 @@ class ShellTest(_Base):
                                verified=True, fs_isolated=True)
 
         proc = mock.Mock()
-        proc.communicate.return_value = (b"hi\n", None)
+        proc.stdout = io.BytesIO(b"hi\n")  # bash читает поток сам (Ctrl+B)
+        proc.poll.return_value = 0
         proc.returncode = 0
         with mock.patch("luna.starfall.sandbox.resolve_spec", side_effect=fake_resolve), \
                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-тест"}), \

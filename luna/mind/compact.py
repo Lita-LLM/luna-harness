@@ -93,6 +93,28 @@ def history_chars(history: list) -> int:
     return sum(message_chars(m) for m in history)
 
 
+PRUNED = "[вывод убран из контекста: он переполнился. Нужен — получи заново]"
+
+
+def prune_tool_outputs(history: list, keep: int = 3) -> tuple:
+    """(история без старых выводов тулов, сколько символов освободили).
+
+    Пары «вызов — результат» остаются, меняется только текст результата;
+    keep последних выводов не трогаем.
+    """
+    places = [i for i, m in enumerate(history) if m.get("role") == "tool"]
+    drop = set(places[:-keep] if keep else places)
+    out, freed = [], 0
+    for i, message in enumerate(history):
+        size = message_chars(message) if i in drop else 0
+        if size > len(PRUNED) + 200:
+            message = {k: v for k, v in message.items() if k != "images"}
+            message["content"] = PRUNED
+            freed += size - len(PRUNED)
+        out.append(message)
+    return out, freed
+
+
 def split_segments(history: list, marks: list) -> tuple:
     """(голова, [(номер хода | None, сообщения)]) по отметкам цикла.
 

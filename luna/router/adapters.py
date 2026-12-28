@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 
+from ..net.http_client import HttpError
 from ..net.sse import parse_sse_lines
+from .errors import is_context_overflow
 from .types import ChatResult, ToolCall, Usage
 
 INTENT_FIELD = "intent"
@@ -201,6 +203,11 @@ class OpenAIAdapter:
                 data = json.loads(event.data)
             except ValueError:
                 continue
+            if data.get("error") and not result.text and not pending:
+                # Часть шлюзов шлёт отказ прямо в стриме с кодом 200.
+                failure = HttpError(400, json.dumps(data, ensure_ascii=False))
+                if is_context_overflow(failure):
+                    raise failure
             usage = data.get("usage")
             if usage:
                 result.usage = Usage(int(usage.get("prompt_tokens") or 0),

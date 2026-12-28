@@ -87,9 +87,13 @@ class Tool:
 
     def run(self, ctx: ToolContext, args: dict) -> ToolResult:
         try:
-            return self.handler(ctx, args or {})
+            result = self.handler(ctx, args or {})
         except Exception as exc:  # noqa: BLE001 — тул не роняет цикл, а докладывает
             return ToolResult(False, "Ошибка тула " + self.name + ": " + str(exc))
+        # assistant и crew отвечают строкой: без обёртки ход падал на result.ok.
+        if isinstance(result, str):
+            return ToolResult(True, result)
+        return result
 
 
 def truncate_output(text: str, limit: int, output_dir: Path | None, name: str) -> tuple[str, str | None]:

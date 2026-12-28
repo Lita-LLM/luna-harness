@@ -468,6 +468,7 @@ def run_headless(prompt: str = "", *, json_mode: bool = False, mode: str = "",
 
         def on_event(event: dict) -> None:
             kind = event.get("type")
+            own = not event.get("agent_id")  # текст помощника — не ответ Луны
             if kind == "usage":
                 cost = float(event.get("cost") or 0.0)
                 if cost > state["cost"]:
@@ -491,9 +492,9 @@ def run_headless(prompt: str = "", *, json_mode: bool = False, mode: str = "",
                                      format(state["cost"], ".4f") + ") — ход прерван.\n")
                     err_stream.flush()
                     agent.interrupt()
-            elif kind == "agent.text":
+            elif kind == "agent.text" and own:
                 state["step_text"].append(str(event.get("text", "")))
-            elif kind == "agent.text.done":
+            elif kind == "agent.text.done" and own:
                 result["steps"] += 1
                 state["last_text"] = "".join(state["step_text"])
                 state["step_text"] = []
@@ -512,14 +513,14 @@ def run_headless(prompt: str = "", *, json_mode: bool = False, mode: str = "",
                                      "ход прерван.\n")
                     err_stream.flush()
                     agent.interrupt()
-            elif kind == "error":
+            elif kind == "error" and own:
                 state["last_error"] = str(event.get("message", ""))
             if output_mode == "stream-json":
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
                 stream.flush()
                 return
             if kind == "agent.text":
-                if buffer_answer:
+                if buffer_answer or not own:
                     return
                 chunk = event.get("text", "")
                 stream.write(chunk)

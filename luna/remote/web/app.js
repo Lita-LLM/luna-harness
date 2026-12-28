@@ -17,7 +17,54 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-// Маленький markdown: блоки кода, `код`, **жирный**, абзацы.
+// Маленький markdown: блоки кода, таблицы, `код`, **жирный**, абзацы.
+function inline(s) {
+  return esc(s)
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+}
+
+// Ячейки строки таблицы: «|» внутри `кода` и «\|» колонки не делят.
+function cells(line) {
+  const out = [""];
+  for (const tok of line.trim().match(/\\\||`[^`]*`|\||[^|`\\]+|./g) || []) {
+    if (tok === "|") out.push("");
+    else out[out.length - 1] += tok.replace(/\\\|/g, "|");
+  }
+  if (line.trim().startsWith("|")) out.shift();
+  if (out.length > 1 && !out[out.length - 1].trim()) out.pop();
+  return out.map((c) => c.trim());
+}
+
+function isDelimiter(line) {
+  return line.includes("|") && cells(line).every((c) => /^:?-+:?$/.test(c));
+}
+
+function para(lines) {
+  return lines.join("").trim() ? "<p>" + inline(lines.join("\n")) + "</p>" : "";
+}
+
+function blocks(part) {
+  let html = "", buf = [];
+  const lines = part.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].includes("|") && i + 1 < lines.length && isDelimiter(lines[i + 1])) {
+      const row = (line, tag) => "<tr>" + cells(line).map((c) => "<" + tag + ">" + inline(c) + "</" + tag + ">").join("") + "</tr>";
+      let table = row(lines[i], "th");
+      for (i += 2; i < lines.length && lines[i].includes("|"); i++) table += row(lines[i], "td");
+      i--;
+      html += para(buf) + '<div class="table"><table>' + table + "</table></div>";
+      buf = [];
+    } else if (!lines[i].trim()) {
+      html += para(buf);
+      buf = [];
+    } else {
+      buf.push(lines[i]);
+    }
+  }
+  return html + para(buf);
+}
+
 function md(text) {
   const parts = String(text).split(/```/);
   let html = "";
@@ -26,13 +73,7 @@ function md(text) {
       const body = part.replace(/^[\w+-]*\n/, "");
       html += "<pre><code>" + esc(body) + "</code></pre>";
     } else {
-      for (const para of part.split(/\n{2,}/)) {
-        if (!para.trim()) continue;
-        let p = esc(para)
-          .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-          .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
-        html += "<p>" + p + "</p>";
-      }
+      html += blocks(part);
     }
   });
   return html;
@@ -200,7 +241,8 @@ const DECISIONS = { yes: "Да", always: "Всегда", always_project: "Все
   stop: "Стоп", edit: "Правка", no_replace: "Нет, вместо этого…", allow: "разрешено", deny: "отказ" };
 
 function onEvent(d) {
-  if (d.agent_id) {  // дети (спутники, рой) — только вехи
+  // дети (спутники, рой) — только вехи и то, что ждёт человека
+  if (d.agent_id && !["guard.ask", "guard.verdict", "ask.user"].includes(d.type)) {
     if (d.type === "agent.spawn") note("✦ " + (d.name || "спутник") + " — " + (d.role || "в работе"));
     else if (d.type === "agent.done") note("✦ " + (d.name || "спутник") + " сдал: " + (d.summary || "").slice(0, 300));
     return;

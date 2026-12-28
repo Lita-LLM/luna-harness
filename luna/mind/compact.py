@@ -115,6 +115,41 @@ def prune_tool_outputs(history: list, keep: int = 3) -> tuple:
     return out, freed
 
 
+UNANSWERED = "Вызов не завершён (ход оборвался), результат неизвестен."
+
+
+def repair_history(history: list) -> list:
+    """Копия истории, где у каждого вызова ровно один ответ сразу следом, а
+    ответов без вызова нет. Оборванный ход иначе даёт 400 на каждый следующий
+    запрос, и сессия мертва."""
+    out: list = []
+    i, n = 0, len(history)
+    while i < n:
+        msg = history[i]
+        i += 1
+        if msg.get("role") == "tool":
+            continue  # свой вызов забрал бы его раньше
+        out.append(msg)
+        calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
+        if not calls:
+            continue
+        answers: dict = {}
+        others: list = []
+        while i < n and history[i].get("role") != "assistant":
+            item = history[i]
+            i += 1
+            if item.get("role") == "tool":
+                answers.setdefault(item.get("tool_call_id"), item)
+            else:
+                others.append(item)
+        for call in calls:
+            out.append(answers.get(call.get("id")) or {
+                "role": "tool", "tool_call_id": call.get("id"),
+                "name": call.get("name"), "content": UNANSWERED})
+        out.extend(others)
+    return out
+
+
 def split_segments(history: list, marks: list) -> tuple:
     """(голова, [(номер хода | None, сообщения)]) по отметкам цикла.
 

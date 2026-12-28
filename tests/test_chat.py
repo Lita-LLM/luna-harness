@@ -85,6 +85,97 @@ class MarkdownTest(unittest.TestCase):
             self.assertLessEqual(width, 12)
 
 
+class TableTest(unittest.TestCase):
+    TABLE = ("| Файл | Строк | Зачем |\n|:--|--:|---|\n"
+             "| `window.py` | 210 | **окно** context_window_size |\n"
+             "| a\\|b | 7 | x |")
+
+    def texts(self, width):
+        from luna.ui.width import str_width
+        lines = ["".join(s.text for s in line)
+                 for line in markdown.render_markdown(self.TABLE, width)]
+        for line in lines:
+            self.assertLessEqual(str_width(line), width, line)
+        return lines
+
+    def test_columns_aligned(self):
+        lines = self.texts(80)
+        self.assertEqual(lines[0], "Файл      │ Строк │ Зачем")
+        self.assertIn("─┼─", lines[1])
+        self.assertEqual(lines[2], "window.py │   210 │ окно context_window_size")
+        self.assertTrue(lines[3].startswith("a|b "))
+
+    def test_long_cell_wraps_inside_column(self):
+        lines = self.texts(34)
+        self.assertIn("_size", "".join(lines))  # не влезло — перенесено, не обрезано
+        self.assertGreater(len(lines), 4)
+        self.assertEqual({line.index("│") for line in lines if "│" in line}, {10})
+
+    def test_too_narrow_becomes_cards(self):
+        lines = self.texts(18)
+        self.assertTrue(lines[0].startswith("• Файл: "))
+        self.assertNotIn("│", "".join(lines))
+
+    def test_pipeless_table_and_streaming_header(self):
+        lines = markdown.render_markdown("a | b\n--- | ---\n1 | 2", 40)
+        self.assertEqual("".join(s.text for s in lines[0]), "a │ b")
+        # Разделитель ещё не пришёл — строка как есть.
+        lines = markdown.render_markdown("| a | b |", 40)
+        self.assertEqual("".join(s.text for s in lines[0]), "| a | b |")
+
+
+class HelperFeedTest(unittest.TestCase):
+    """Помощник не заваливает ленту и историю главной Луны."""
+
+    BASE = {"agent_id": "c1", "parent_id": "main", "agent_name": "research-gui",
+            "name": "research-gui"}
+    EVENTS = [
+        {"type": "agent.spawn"}, {"type": "turn.start"},
+        {"type": "agent.thinking", "text": "чужая мысль"},
+        {"type": "agent.text", "text": "чужой текст"},
+        {"type": "tool.call", "id": "t1", "name": "bash", "args": {"command": "dir"}},
+        {"type": "tool.call", "id": "t2", "name": "read", "args": {"path": "a.py"}},
+        {"type": "turn.done"},
+    ]
+
+    def test_one_line_per_helper(self):
+        app = make_app()
+        app.busy = True
+        for event in self.EVENTS:
+            app.on_agent_event(dict(self.BASE, **event))
+        self.assertEqual([e.kind for e in app.entries], ["notice"])
+        self.assertIn("действий: 2 · read a.py", app.entries[0].text)
+        self.assertTrue(app.busy)  # чужой turn.done не гасит занятость
+        app.on_agent_event(dict(self.BASE, type="guard.ask", id="t3", tool="bash"))
+        self.assertEqual(app.entries[-1].kind, "guard")
+
+    def test_repair_history(self):
+        from luna.mind.compact import UNANSWERED, repair_history
+
+        history = [
+            {"role": "user", "content": "а"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "1", "name": "assistant"}, {"id": "2", "name": "bash"}]},
+            {"role": "user", "content": "вставка"},
+            {"role": "tool", "tool_call_id": "2", "content": "ок"},
+            {"role": "assistant", "content": "б"},
+            {"role": "tool", "tool_call_id": "9", "content": "сирота"},
+        ]
+        fixed = repair_history(history)
+        self.assertEqual([m["role"] for m in fixed],
+                         ["user", "assistant", "tool", "tool", "user", "assistant"])
+        self.assertEqual([m["content"] for m in fixed[2:4]], [UNANSWERED, "ок"])
+        self.assertEqual(len(history), 6)  # сама история не меняется: на ней отметки
+
+    def test_history_skips_helper(self):
+        from luna.core.sessions import build_state
+
+        records = [{"kind": "command", "data": {"type": "user.message", "text": "привет"}}]
+        records += [{"kind": "event", "data": dict(self.BASE, **e)} for e in self.EVENTS]
+        history = build_state(records)["history"]
+        self.assertEqual([m["role"] for m in history], ["user"])
+
+
 class WrapTest(unittest.TestCase):
     def test_wrap_words(self):
         self.assertEqual(markdown.wrap_text("раз два три четыре", 7),

@@ -365,6 +365,24 @@ class AssistantToolTest(AgentsCase):
         out = _assistant(ctx, {"action": "result", "name": "Параллельный"})
         self.assertIn("Эхо: Параллельное дело", out)
 
+    def test_turn_survives_helper_call(self):
+        # Тул отвечает строкой: ход главного агента раньше падал на result.ok,
+        # а вызов без ответа в истории давал 400 на все следующие запросы.
+        from luna.devtools.fake_llm import set_script
+
+        set_script([{"tool_calls": [{"name": "assistant",
+                                     "arguments": {"action": "list"}}]},
+                    {"text": "Готово"}])
+        self.settings_events = []
+        owner = self.make(mode="yolo")
+        self.settings.set("model.main", "fake:script")
+        owner.listen(self.settings_events.append)
+        owner.handle_command({"type": "user.message", "text": "Кто помогал?"})
+        kinds = [e["type"] for e in self.settings_events]
+        self.assertNotIn("error", kinds)
+        result = next(e for e in self.settings_events if e["type"] == "tool.result")
+        self.assertIn("Ассистентов не было", result["output"])
+
     def test_disabled_by_setting(self):
         from luna.agents.tools import _assistant
 

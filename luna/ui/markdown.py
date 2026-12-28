@@ -1,8 +1,8 @@
 """Простой markdown ленты чата и перенос строк с учётом юникода.
 
 Поддерживается ровно то, что нужно ленте: заголовки, жирный и курсив,
-списки, `код` в строке, блоки кода с лёгкой подсветкой, цитаты и ссылки
-(показываются текстом). Разбор — в блоки и спаны; перенос режет спаны на
+списки, `код` в строке, блоки кода с лёгкой подсветкой, таблицы, цитаты и
+ссылки (показываются текстом). Разбор — в блоки и спаны; перенос режет спаны на
 визуальные строки, не ломая широкие символы (CJK, эмодзи) пополам.
 """
 
@@ -36,18 +36,29 @@ class Span:
 
 @dataclass
 class Block:
-    kind: str  # heading | para | list | code | quote
+    kind: str  # heading | para | list | code | quote | table
     spans: list = field(default_factory=list)   # для heading/para/quote: спаны
     items: list = field(default_factory=list)   # для list: список списков спанов
-    lines: list = field(default_factory=list)   # для code: строки исходника
+    lines: list = field(default_factory=list)   # для code и недописанной таблицы
     lang: str = ""
     level: int = 0                              # для heading
+    rows: list = field(default_factory=list)    # для table: шапка и строки ячеек
+    align: list = field(default_factory=list)   # для table: left | center | right
 
 
+# Подчёркивания внутри слова — не разметка, иначе context_window_size
+# в тексте и в ячейках теряет «_».
 _INLINE_RE = re.compile(
-    r"(\*\*.+?\*\*|__.+?__|`[^`]+`|\*[^*\n]+?\*|_[^_\n]+?_|\[[^\]]+\]\([^)]+\))",
+    r"(\*\*.+?\*\*|(?<!\w)__.+?__(?!\w)|`[^`]+`"
+    r"|\*(?!\s)[^*\n]+?(?<!\s)\*|(?<!\w)_(?!\s)[^_\n]+?(?<!\s)_(?!\w)"
+    r"|\[[^\]]+\]\([^)]+\))",
     re.DOTALL,
 )
+# Ячейки строки таблицы: `|` внутри `кода` и «\|» колонки не делят.
+_ROW_RE = re.compile(r"\\\||`[^`]*`|\||[^|`\\]+|.")
+_DELIM_RE = re.compile(r"^:?-+:?$")
+_CELL_SEP = " │ "
+_MIN_COL = 8  # уже — колонки нечитаемы, таблица идёт карточками
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _LIST_RE = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
 _KEYWORDS = frozenset(
@@ -79,6 +90,33 @@ def parse_inline(text: str) -> list:
     if pos < len(text):
         spans.append(Span(text[pos:]))
     return spans or [Span("")]
+
+
+def split_row(line: str) -> list:
+    """Строка таблицы → тексты ячеек (крайние «|» необязательны)."""
+    line = line.strip()
+    cells = [""]
+    for tok in _ROW_RE.findall(line):
+        if tok == "|":
+            cells.append("")
+        else:
+            cells[-1] += tok.replace("\\|", "|")
+    if line.startswith("|"):
+        cells = cells[1:]
+    if len(cells) > 1 and line.endswith("|") and not cells[-1].strip():
+        cells = cells[:-1]
+    return [c.strip() for c in cells]
+
+
+def _delimiter_align(line: str) -> list | None:
+    """Строка «|---|:--:|» → выравнивания колонок; не разделитель — None."""
+    if "|" not in line:
+        return None
+    cells = split_row(line)
+    if not cells or not all(_DELIM_RE.match(c) for c in cells):
+        return None
+    return ["center" if c.startswith(":") and c.endswith(":")
+            else "right" if c.endswith(":") else "left" for c in cells]
 
 
 def parse_markdown(text: str) -> list:
@@ -131,9 +169,24 @@ def parse_markdown(text: str) -> list:
             blocks.append(Block("quote", spans=parse_inline(stripped[2:])))
             i += 1
             continue
+        align = (_delimiter_align(lines[i + 1])
+                 if "|" in stripped and i + 1 < len(lines) else None)
+        if align:
+            flush_para()
+            piped = stripped.startswith("|")
+            rows = [split_row(stripped)]
+            i += 2
+            while i < len(lines):
+                row = lines[i].strip()
+                if not (row.startswith("|") if piped else "|" in row):
+                    break
+                rows.append(split_row(row))
+                i += 1
+            blocks.append(Block("table", rows=rows, align=align))
+            continue
         if stripped.startswith("|"):
-            # Таблица (ЗАДАЧА-18): строки не склеиваем в абзац — при
-            # отрисовке каждая обрежется по ширине с пометкой.
+            # Разделителя ещё нет (таблица дописывается в стриме) или не
+            # будет: строки не склеиваем в абзац, показываем как есть.
             flush_para()
             tbl = []
             while i < len(lines) and lines[i].strip().startswith("|"):
@@ -253,8 +306,8 @@ def wrap_spans(spans: list, width: int) -> list:
 
 def clip_spans(spans: list, width: int) -> list:
     """Спаны → одна строка не шире width ячеек: лишнее обрезано по границе
-    символа, в конце — пометка «…». Для кода и таблиц (ЗАДАЧА-18): перенос
-    по словам ломает их смысл, обрезка — нет."""
+    символа, в конце — пометка «…». Для кода (ЗАДАЧА-18): перенос по словам
+    ломает его смысл, обрезка — нет."""
     width = max(1, width)
     if sum(str_width(s.text) for s in spans) <= width:
         return [Span(s.text, s.style) for s in spans]
@@ -290,6 +343,92 @@ def wrap_text(text: str, width: int) -> list:
     return out or [""]
 
 
+def _spans_width(spans: list) -> int:
+    return sum(str_width(s.text) for s in spans)
+
+
+def _column_widths(natural: list, room: int) -> list | None:
+    """Ширины колонок под room ячеек: узкие остаются как есть, широкие делят
+    остаток поровну. Не влезают читаемо — None."""
+    if sum(natural) <= room:
+        return natural
+    cap, high = 1, max(natural)
+    while cap < high:
+        mid = (cap + high + 1) // 2
+        if sum(min(n, mid) for n in natural) <= room:
+            cap = mid
+        else:
+            high = mid - 1
+    if cap < _MIN_COL:
+        return None
+    widths = [min(n, cap) for n in natural]
+    spare = room - sum(widths)
+    for i, n in enumerate(natural):
+        if spare > 0 and widths[i] < n:
+            widths[i] += 1
+            spare -= 1
+    return widths
+
+
+def _render_records(cells: list, width: int) -> list:
+    """Таблица, не влезающая в колонки: каждая строка — «шапка: значение»."""
+    head, body = cells[0], cells[1:]
+    if not body:
+        body, head = [head], [[] for _ in head]
+    out: list = []
+    for row in body:
+        for i, cell in enumerate(row):
+            label = head[i] + [Span(": ", DIM)] if _spans_width(head[i]) else []
+            for k, line in enumerate(wrap_spans(label + cell, max(1, width - 2))):
+                marker = "• " if i == 0 and k == 0 else "  "
+                out.append([Span(marker, BULLET)] + line)
+    return out
+
+
+def render_table(rows: list, align: list, width: int) -> list:
+    """Таблица → визуальные строки: колонки по содержимому, длинное
+    переносится внутри своей ячейки."""
+    count = max(len(r) for r in rows)
+    cells = [[parse_inline(c) for c in row + [""] * (count - len(row))]
+             for row in rows]
+    for cell in cells[0]:
+        for span in cell:
+            if span.style == PLAIN:
+                span.style = BOLD
+    natural = [max(1, max(_spans_width(row[i]) for row in cells))
+               for i in range(count)]
+    widths = _column_widths(natural, width - len(_CELL_SEP) * (count - 1))
+    if widths is None:
+        return _render_records(cells, width)
+    wrapped = [[wrap_spans(c, widths[i]) for i, c in enumerate(row)]
+               for row in cells]
+    # Многострочные записи без линеек между ними сливаются.
+    tall = any(len(c) > 1 for row in wrapped[1:] for c in row)
+    rule = "─┼─".join("─" * w for w in widths)
+    out: list = []
+    for r, row in enumerate(wrapped):
+        if r == 1 or (r > 1 and tall):
+            out.append([Span(rule, DIM)])
+        for k in range(max(len(c) for c in row)):
+            line: list = []
+            for i, cell in enumerate(row):
+                spans = cell[k] if k < len(cell) else []
+                pad = max(0, widths[i] - _spans_width(spans))
+                side = align[i] if i < len(align) else "left"
+                left = pad if side == "right" else pad // 2 if side == "center" else 0
+                if i:
+                    line.append(Span(_CELL_SEP, DIM))
+                if left:
+                    line.append(Span(" " * left))
+                line += spans
+                if pad > left and i < count - 1:
+                    line.append(Span(" " * (pad - left)))
+            out.append(line)
+    if len(rows) == 1:
+        out.append([Span(rule, DIM)])
+    return out
+
+
 def render_markdown(text: str, width: int) -> list:
     """Текст → визуальные строки спанов для ленты шириной width."""
     out: list = []
@@ -309,6 +448,8 @@ def render_markdown(text: str, width: int) -> list:
         elif block.kind == "code":
             for raw in block.lines:
                 out.append(clip_spans(highlight_code_line(raw), width))
+        elif block.kind == "table" and block.rows:
+            out.extend(render_table(block.rows, block.align, width))
         elif block.kind == "table":
             for raw in block.lines:
                 out.append(clip_spans([Span(raw)], width))

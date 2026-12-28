@@ -150,6 +150,9 @@ class Nibbler:
 
     def _observe(self, ev: dict) -> None:
         kind = ev.get("type")
+        if ev.get("agent_id") and kind in ("agent.text", "agent.text.done",
+                                           "turn.start", "turn.done"):
+            return  # чужие реплики и ходы сбили бы счёт своих
         self._transcribe(ev)
         if kind == "user.message":
             text = " ".join(str(ev.get("text", "")).split())

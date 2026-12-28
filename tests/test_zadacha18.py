@@ -498,7 +498,7 @@ class FeedWidthTest(unittest.TestCase):
         help_entry = Entry("help", text="справка " + "слово " * 30)
         self.assertTrue(all(w <= 30 for w in self.lines_width(app, help_entry, 30)))
 
-    def test_code_and_tables_clipped_not_wrapped(self):
+    def test_code_clipped_tables_wrapped(self):
         long_code = "```python\nx = " + "a + " * 30 + "b\n```"
         lines = render_markdown(long_code, 24)
         self.assertEqual(len(lines), 1)                # код не переносится
@@ -507,7 +507,9 @@ class FeedWidthTest(unittest.TestCase):
         self.assertTrue(lines[0][-1].text.endswith("…"))
         table = "| колонка | значение |\n| --- | --- |\n| " + "x" * 40 + " | 1 |"
         tlines = render_markdown(table, 24)
-        self.assertEqual(len(tlines), 3)               # строки таблицы — по одной
+        # Таблица переносится внутри колонок: ничего не теряется.
+        joined = "".join(s.text for line in tlines for s in line)
+        self.assertEqual(joined.count("x"), 40)
         for line in tlines:
             self.assertLessEqual(sum(str_width(s.text) for s in line), 24)
 

@@ -78,6 +78,10 @@ _STYLE_MAP = {
     "notice": ("violet", _color.DIM),
 }
 
+# События помощников, которые идут в ленту как свои: ждут человека.
+# usage — расход, статус-бар сам отсеивает чужой.
+_CHILD_PASS = ("guard.ask", "guard.verdict", "ask.user", "usage")
+
 # Реестр команд чата (ЗАДАЧА-16): один источник для диспетчера /-команд,
 # выбиралки /help, Tab-дополнения после «/» и текстовой справки HELP_TEXT.
 # Опись решений по эталонам — docs/research/КОМАНДЫ.md.
@@ -496,6 +500,18 @@ def _find_links(text: str) -> list:
         start = str_width(text[:m.start()])
         out.append((start, start + str_width(token) - 1, token))
     return out
+
+
+def _short(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _from_child(ev: dict, text: str) -> str:
+    """Пометка, чей это вопрос: спрашивать может и помощник."""
+    name = str(ev.get("agent_name") or "помощник")
+    if not ev.get("agent_id") or name in text:
+        return text
+    return "✦ " + name + ": " + text
 
 
 def compact_args(name: str, args: dict) -> str:
@@ -2632,6 +2648,35 @@ class ChatApp:
         finally:
             self._event_depth -= 1
 
+    def _child_event(self, ev: dict, kind: str) -> None:
+        """Событие помощника: в ленте — одна строка на помощника. Его мысли,
+        текст, тулы и ходы не наши: вперемешку с лентой это спам, а чужой
+        turn.done ещё и гасил занятость главной Луны."""
+        if kind not in ("agent.spawn", "agent.done", "tool.call", "error"):
+            return
+        key = "child:" + str(ev.get("agent_id"))
+        name = str(ev.get("agent_name") or ("" if kind == "tool.call"
+                                            else ev.get("name")) or "помощник")
+        entry = self._find("notice", key)
+        if entry is None:
+            entry = self._add(Entry("notice", entry_id=key))
+        text = "✦ " + name
+        if kind == "agent.spawn":
+            text += " — помощник взялся за работу (/agents)"
+        elif kind == "tool.call":
+            entry.items.append(str(ev.get("id", "")))
+            what = " ".join((str(ev.get("name", "")) + " " + compact_args(
+                str(ev.get("name", "")), ev.get("args") or {})).split())
+            text += " — действий: " + str(len(entry.items)) + " · " + _short(what, 60)
+        elif kind == "error":
+            text += ": ✗ " + _short(" ".join(str(ev.get("message", "")).split()), 200)
+        else:
+            summary = " ".join(str(ev.get("summary") or "").split())
+            done = " (действий: " + str(len(entry.items)) + ")" if entry.items else ""
+            text += " сдал" + done + (": " + _short(summary, 200) if summary else "")
+        entry.text = text
+        entry._cache_key = None  # длина строки могла не измениться
+
     def _on_agent_event(self, ev: dict) -> None:
         if self.journal is not None and not self._restoring:
             self.journal.append_event(ev)
@@ -2640,6 +2685,9 @@ class ChatApp:
         kind = ev.get("type")
         self._observe_panels(ev, kind)
         self._last_change = self._clock()
+        if ev.get("agent_id") and kind not in _CHILD_PASS:
+            self._child_event(ev, str(kind or ""))
+            return
         if kind == "session.start":
             self.model = str(ev.get("model") or self.model)
             self.mode = str(ev.get("mode") or self.mode)
@@ -2749,7 +2797,7 @@ class ChatApp:
                 self._add(Entry("notice", text="Модели ушли картинки: " + "; ".join(shown)))
         elif kind == "guard.ask":
             entry = Entry("guard", name=str(ev.get("tool", "")),
-                          intent=str(ev.get("intent", "")),
+                          intent=_from_child(ev, str(ev.get("intent", ""))),
                           args=dict(ev.get("args") or {}),
                           entry_id=str(ev.get("id", "")), status="pending",
                           risk=str(ev.get("risk", "")),
@@ -2759,7 +2807,7 @@ class ChatApp:
             # ищем идущий тул с тем же именем. Показываться блок будет
             # внутри записи тула — между вызовом и результатом (п. 3).
             tool = self._find("tool", entry.entry_id)
-            if tool is None:
+            if tool is None and not ev.get("agent_id"):
                 for cand in reversed(self.entries):
                     if (cand.kind == "tool" and cand.status == "running"
                             and cand.name == entry.name):
@@ -2775,7 +2823,7 @@ class ChatApp:
             if entry is not None and entry.status == "pending":
                 entry.status = str(ev.get("decision", ""))
         elif kind == "ask.user":
-            self._add(Entry("ask", text=str(ev.get("question", "")),
+            self._add(Entry("ask", text=_from_child(ev, str(ev.get("question", ""))),
                             options=list(ev.get("options") or []),
                             entry_id=str(ev.get("id", "")), status="pending"))
             self._notify("Луна задала вопрос")

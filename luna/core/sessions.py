@@ -451,8 +451,8 @@ def build_state(records: list) -> dict:
                 else:
                     start_turn(text)
             continue
-        if kind != "event":
-            continue
+        if kind != "event" or data.get("agent_id"):
+            continue  # ход помощника — не история главного агента
         etype = data.get("type")
         if etype == "goal.state":
             goal = {key: data.get(key) for key in ("status", "text", "turns")}

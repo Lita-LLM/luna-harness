@@ -1128,8 +1128,10 @@ class Agent:
         слепой, и тот же запрос уходит с описаниями вместо картинок.
         """
         from ..router.errors import is_blind_model, is_image_refusal, is_image_suspect
+        from .compact import repair_history
         from .vision import has_images
 
+        messages = repair_history(messages)
         vision = self._vision_ctl()
         ref = self._main_ref()
         view = vision.view(messages, ref)

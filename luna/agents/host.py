@@ -214,8 +214,11 @@ class AgentHost:
         ev = dict(event)
         ev["agent_id"] = child.id
         ev["parent_id"] = child.parent_id
-        ev["kind"] = child.kind
-        ev["name"] = child.name
+        ev["agent_name"] = child.name
+        ev["agent_kind"] = child.kind
+        # name и kind у части событий свои (tool.call: имя тула) — не затирать.
+        ev.setdefault("name", child.name)
+        ev.setdefault("kind", child.kind)
         return ev
 
     # --- порождение ------------------------------------------------------
@@ -462,7 +465,7 @@ class AgentHost:
 
     def _claim_file(self, child: Child, ev: dict) -> None:
         """Два спутника правят один файл: второй получает предупреждение."""
-        if child.kind != "satellite" or ev.get("tool") not in WRITE_TOOLS:
+        if child.kind != "satellite" or ev.get("name") not in WRITE_TOOLS:
             return
         args = ev.get("args") or {}
         raw = args.get("path") or args.get("file_path") or ""

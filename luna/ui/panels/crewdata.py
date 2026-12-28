@@ -48,10 +48,14 @@ class CrewData:
         if not agent_id:
             return
         row = self._row(agent_id)
-        if ev.get("name"):
-            row["name"] = str(ev["name"])
-        if ev.get("kind"):
-            row["kind"] = str(ev["kind"])
+        # У tool.* поле name — имя тула, а не помощника.
+        name = ev.get("agent_name") or (
+            "" if str(etype).startswith("tool.") else ev.get("name"))
+        if name:
+            row["name"] = str(name)
+        kind = ev.get("agent_kind") or ev.get("kind")
+        if kind:
+            row["kind"] = str(kind)
         if etype == "agent.spawn":
             row["role"] = str(ev.get("role") or "")
             row["model"] = str(ev.get("model") or "")

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 
 from . import PanelContent, register_panel
@@ -33,11 +34,22 @@ def _entry_chars(entry) -> int:
     if entry.kind == "tool":
         total += len(entry.output or "") + len(entry.summary or "")
         if entry.args:
-            try:
-                total += len(json.dumps(entry.args, ensure_ascii=False, default=str))
-            except (TypeError, ValueError):
-                total += len(str(entry.args))
+            total += _args_chars(entry)
     return total
+
+
+def _args_chars(entry) -> int:
+    # Панель считается на каждом кадре: переводить в JSON аргументы всех
+    # вызовов заново — заметный тормоз на длинном разговоре.
+    cached = getattr(entry, "_args_chars", None)
+    if cached is not None and cached[0] is entry.args:
+        return cached[1]
+    try:
+        size = len(json.dumps(entry.args, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        size = len(str(entry.args))
+    entry._args_chars = (entry.args, size)
+    return size
 
 
 def _bar(pct: float, width: int) -> str:
@@ -79,8 +91,8 @@ class ContextPanel(PanelContent):
             return out
         chars: dict = {}
         total = 0
-        for entry in entries:
-            size = _entry_chars(entry)
+        sizes = [_entry_chars(entry) for entry in entries]
+        for entry, size in zip(entries, sizes):
             total += size
             group = _group_of(entry.kind)
             chars[group] = chars.get(group, 0) + size
@@ -93,14 +105,12 @@ class ContextPanel(PanelContent):
             out.append("  " + _bar(pct, width))
         out.append("")
         out.append("крупнейшие сообщения:")
-        biggest = sorted(entries, key=_entry_chars, reverse=True)[:5]
-        for entry in biggest:
-            out.append("  " + str(_entry_chars(entry)) + " симв · "
-                       + _first_line(entry))
-        heavy = [e for e in entries
+        for i in heapq.nlargest(5, range(len(entries)), key=sizes.__getitem__):
+            out.append("  " + str(sizes[i]) + " симв · " + _first_line(entries[i]))
+        heavy = [i for i, e in enumerate(entries)
                  if e.kind == "tool" and len(e.output or "") > 2000]
         if heavy:
-            heavy_chars = sum(_entry_chars(e) for e in heavy)
+            heavy_chars = sum(sizes[i] for i in heavy)
             share = format(100.0 * heavy_chars / total, ".0f") if total else "0"
             out.append("")
             out.append("кандидаты на сжатие: вывод тулов — " + str(len(heavy))

@@ -564,6 +564,14 @@ class Entry:
     _cache_key: object = field(default=None, repr=False, compare=False)
     _cache_lines: object = field(default=None, repr=False, compare=False)
     _cache_texts: object = field(default=None, repr=False, compare=False)
+    _cache_map: object = field(default=None, repr=False, compare=False)
+
+
+def _line_owners(entry: Entry, count: int) -> list:
+    """Привязка визуальных строк к записи: (запись, первая ли строка)."""
+    if not count:
+        return []
+    return [(entry, True)] + [(entry, False)] * (count - 1)
 
 
 class ChatApp:
@@ -707,6 +715,8 @@ class ChatApp:
         self.zones: list = []            # карта кликабельных зон последнего кадра
         self._hover_pos = None           # где мышь: подсветка подсказки клавиши
         self._line_map: list = []        # визуальная строка ленты → (запись, первая?)
+        self._guard_index = None  # id тула → его подтверждения; живёт один кадр
+        self._frame_stamp: tuple = ()  # общая часть ключей кэша прошлого кадра
         self._block_sel = None           # запись под курсором блоков (Alt+↑/↓)
         self._stash: tuple | None = None  # (текст, курсор) заначки Ctrl+S
         self._guard_replace = False      # Предохранитель: «нет, и вот что вместо»
@@ -867,6 +877,10 @@ class ChatApp:
         self.busy = False
         for entry in self.entries:
             entry.streaming = False
+            if entry.kind == "thinking" and not entry.finished_at:
+                # Без отметки конца запись считается живой и перерисовывалась
+                # бы на каждом кадре до конца сессии.
+                entry.finished_at = entry.born or self._clock()
             if entry.kind in ("guard", "ask") and entry.status == "pending":
                 entry.status = "прервано"
         # Незаконченный Звездопад прошлой сессии (ЗАДАЧА-15): предложить
@@ -5353,7 +5367,29 @@ class ChatApp:
             out.append((text, fg, attrs))
         return out
 
-    def _entry_cache_key(self, entry: Entry, width: int, now: float):
+    def _feed_frame(self, width: int) -> tuple:
+        """То общее для всех записей, что влияет на их строки.
+
+        Считается раз на кадр: настройки читаются не по разу на каждую
+        запись — на длинной ленте это были десятки тысяч чтений за кадр.
+        """
+        anim = self._anim_on()
+        fade_s = 0.0
+        if anim and str(self.settings.get("ui.stream_fade") or "off") != "off":
+            fade_s = max(0.05, float(self.settings.get("ui.stream_fade_ms")
+                                     or 220) / 1000.0)
+        stamp = (width, self.expand_all, self._thinking_mode(),
+                 bool(self.settings.get("ui.details")),
+                 int(self.settings.get("ui.diff_lines") or 12),
+                 self.glyph_mode, self._applied_theme, anim,
+                 self.guard_editing, self._guard_replace)
+        if stamp == self._frame_stamp:
+            stamp = self._frame_stamp  # тот же объект сравнивается мгновенно
+        else:
+            self._frame_stamp = stamp
+        return stamp, anim, fade_s
+
+    def _entry_cache_key(self, entry: Entry, now: float, frame: tuple):
         """Ключ кэша строк записи или None — запись живая, не кэшируем.
 
         Живые: стрим, идущий тул, незаконченные рассуждения, свежий
@@ -5362,56 +5398,60 @@ class ChatApp:
         остальное на длинной ленте неизменно — а пересчитывать перенос
         и раскраску всей ленты на каждый кадр слабая машина не тянет
         (замер до правки: ~275 мс кадр на ленте в 3600 строк).
+
+        Вызывается для каждой записи на каждом кадре: здесь нельзя ни
+        читать настройки, ни перебирать ленту.
         """
+        stamp, anim, fade_s = frame
         if entry.streaming:
             return None
-        if entry.kind == "tide" and self._anim_on() \
+        kind = entry.kind
+        if kind == "tide" and anim \
                 and now - (entry.finished_at or 0.0) < _TIDE_SHINE_SEC:
             return None  # по разделителю ещё бежит блик
-        if entry.kind == "tool" and entry.status == "running":
+        if kind == "tool" and entry.status == "running":
             return None
-        if entry.kind == "thinking":
+        if kind == "thinking":
             if not entry.finished_at:
                 return None
-            if entry.summary_lines and self._anim_on() \
+            if entry.summary_lines and anim \
                     and now - entry.summary_lines[-1][1] < 0.9:
                 return None  # пересказ ещё проявляется градиентом
-        if entry.chunk_marks and self._anim_on() \
-                and str(self.settings.get("ui.stream_fade") or "off") != "off":
-            fade_s = max(0.05, float(self.settings.get("ui.stream_fade_ms")
-                                     or 220) / 1000.0)
-            if now - entry.chunk_marks[-1][1] < fade_s:
-                return None  # хвост стрима ещё проявляется
-        if self._anim_on() and entry.born and now - entry.born < 0.35:
+        if fade_s and entry.chunk_marks \
+                and now - entry.chunk_marks[-1][1] < fade_s:
+            return None  # хвост стрима ещё проявляется
+        if anim and entry.born and now - entry.born < 0.35:
             return None  # собственное появление записи ещё идёт
-        stamp = [entry.kind, len(entry.text), entry.status, entry.ok,
-                 entry.summary, len(entry.output), len(entry.summary_lines),
-                 entry.summary_lines[-1][1] if entry.summary_lines else 0.0,
-                 entry.selected, entry.answer, entry.intent, entry.name,
-                 entry.risk, entry.reason]
-        if entry.kind in ("tool", "guard"):
-            stamp.append(tuple(sorted((k, str(v)[:40])
-                                      for k, v in (entry.args or {}).items())))
-        if entry.kind == "tide":
-            stamp.append(tuple(entry.items))
-        if entry.kind == "todo":
-            items = entry.items or self.todos
-            stamp.append(tuple((str(it.get("text", "")), str(it.get("status", "")))
-                               for it in items))
-        if entry.kind == "tool":
-            stamp.append(tuple((g.entry_id, g.status,
-                                tuple(sorted((k, str(v)[:40])
-                                             for k, v in (g.args or {}).items())))
-                               for g in self._guards_for(entry)))
-        return (width, self._exp(entry), self.expand_all,
-                self._thinking_mode(), bool(self.settings.get("ui.details")),
-                int(self.settings.get("ui.diff_lines") or 12),
-                self.glyph_mode, self._applied_theme, self._anim_on(),
-                self.guard_editing, self._guard_replace, tuple(stamp))
+        own = (stamp, kind, entry.expanded, len(entry.text), entry.status,
+               entry.ok, entry.summary, len(entry.output),
+               len(entry.summary_lines),
+               entry.summary_lines[-1][1] if entry.summary_lines else 0.0,
+               entry.selected, entry.answer, entry.intent, entry.name,
+               entry.risk, entry.reason)
+        if kind == "tool" or kind == "guard":
+            own += (tuple(sorted((k, str(v)[:40])
+                                 for k, v in (entry.args or {}).items())),)
+            if kind == "tool":
+                guards = self._guards_for(entry)
+                if guards:
+                    own += (tuple((g.entry_id, g.status,
+                                   tuple(sorted((k, str(v)[:40])
+                                                for k, v in (g.args or {}).items())))
+                                  for g in guards),)
+        elif kind == "tide":
+            own += (tuple(entry.items),)
+        elif kind == "todo":
+            own += (tuple((str(it.get("text", "")), str(it.get("status", "")))
+                          for it in entry.items or self.todos),)
+        return own
 
-    def _entry_lines(self, entry: Entry, width: int, now: float):
-        """Визуальные строки записи: из кэша, если запись не изменилась."""
-        key = self._entry_cache_key(entry, width, now)
+    def _entry_lines(self, entry: Entry, width: int, now: float, frame=None):
+        """Визуальные строки записи: из кэша, если запись не изменилась.
+
+        frame — общее для кадра из _feed_frame; лента передаёт его сама,
+        чтобы не собирать на каждую запись.
+        """
+        key = self._entry_cache_key(entry, now, frame or self._feed_frame(width))
         if key is not None and entry._cache_key == key \
                 and entry._cache_lines is not None:
             return entry._cache_lines
@@ -5435,6 +5475,7 @@ class ChatApp:
             entry._cache_lines = lines
             entry._cache_texts = ["".join(t for t, _f, _a in spans)
                                   for spans, _bg in lines]
+            entry._cache_map = _line_owners(entry, len(lines))
         return lines
 
     def _entry_lines_fresh(self, entry: Entry, width: int, now: float):
@@ -5714,9 +5755,31 @@ class ChatApp:
 
     def _guards_for(self, tool_entry: Entry) -> list:
         """Подтверждения, относящиеся к этому тулу, в порядке прихода."""
+        if self._guard_index is not None:
+            return self._guard_index.get(tool_entry.entry_id, [])
         return [e for e in self.entries
                 if e.kind == "guard" and e.guard_of
                 and e.guard_of == tool_entry.entry_id]
+
+    @contextlib.contextmanager
+    def _guard_scope(self):
+        """На время кадра — подтверждения по тулам за один проход ленты.
+
+        Перебирать ленту на каждый тул — квадрат от длины разговора: на
+        тысяче ходов кадр рисовался больше секунды.
+        """
+        if self._guard_index is not None:  # уже внутри кадра
+            yield
+            return
+        index: dict = {}
+        for e in self.entries:
+            if e.kind == "guard" and e.guard_of:
+                index.setdefault(e.guard_of, []).append(e)
+        self._guard_index = index
+        try:
+            yield
+        finally:
+            self._guard_index = None
 
     def _thinking_mode(self) -> str:
         """Режим показа рассуждений (ЗАДАЧА-19): hidden | summary | full.
@@ -5798,37 +5861,44 @@ class ChatApp:
         return False
 
     def _feed_lines(self, width: int, now: float):
+        with self._guard_scope():
+            return self._build_feed(width, now)
+
+    def _build_feed(self, width: int, now: float):
         lines: list = []
         texts: list = []
-        self._line_map = []
+        owners: list = []
+        frame = self._feed_frame(width)
         thinking_mode = self._thinking_mode()
+        tools = {e.entry_id for e in self.entries if e.kind == "tool"}
         for entry in self.entries:
             if (entry.kind == "guard" and entry.guard_of
-                    and self._find("tool", entry.guard_of) is not None):
+                    and entry.guard_of in tools):
                 continue  # рисуется внутри своего тула, между вызовом и результатом
-            if entry.kind == "thinking" and not self._exp(entry) \
-                    and thinking_mode == "hidden":
+            if entry.kind == "thinking" and thinking_mode == "hidden" \
+                    and not self._exp(entry):
                 continue  # /thinking скрыл показ рассуждений
-            entry_lines = self._entry_lines(entry, width, now)
+            entry_lines = self._entry_lines(entry, width, now, frame)
             if entry._cache_lines is entry_lines \
                     and entry._cache_texts is not None \
                     and len(entry._cache_texts) == len(entry_lines):
-                entry_texts = entry._cache_texts
+                lines += entry_lines
+                texts += entry._cache_texts
+                owners += entry._cache_map
             else:
-                entry_texts = ["".join(t for t, _f, _a in spans)
-                               for spans, _bg in entry_lines]
-            for i, line in enumerate(entry_lines):
-                lines.append(line)
-                texts.append(entry_texts[i])
-                self._line_map.append((entry, i == 0))
+                lines += entry_lines
+                texts += ["".join(t for t, _f, _a in spans)
+                          for spans, _bg in entry_lines]
+                owners += _line_owners(entry, len(entry_lines))
             lines.append(([], None))
             texts.append("")
-            self._line_map.append(None)
+            owners.append(None)
         if lines:
             lines.pop()
             texts.pop()
-            self._line_map.pop()
+            owners.pop()
         self._feed_texts = texts
+        self._line_map = owners
         return lines
 
     # --- полоса прокрутки ленты (ЗАДАЧА-22) --------------------------------
@@ -6192,7 +6262,8 @@ class ChatApp:
         решает, не пора ли в слабый режим (см. _note_frame_time)."""
         started = time.perf_counter()
         try:
-            return self._draw_frame(cols, rows, now)
+            with self._guard_scope():
+                return self._draw_frame(cols, rows, now)
         finally:
             self._note_frame_time(time.perf_counter() - started)
 

@@ -211,6 +211,33 @@ class PerfTest(unittest.TestCase):
         # До кэша кадр на такой ленте стоил ~275 мс; цель — заметно ниже 100.
         self.assertLess(median, 100.0)
 
+    def test_frame_work_does_not_grow_quadratically(self):
+        """Кадр не перебирает ленту на каждый тул и не читает настройки
+        на каждую запись — из-за этого тысяча ходов рисовалась секундами."""
+
+        class Counting(list):
+            passes = 0
+
+            def __iter__(self):
+                Counting.passes += 1
+                return super().__iter__()
+
+        def frame_cost(tools: int):
+            app = make_app(self)
+            for i in range(tools):
+                app.entries.append(Entry("tool", name="bash", entry_id=str(i),
+                                         status="done", output="готово"))
+                app.entries.append(Entry("guard", name="bash", guard_of=str(i),
+                                         status="yes"))
+            app.draw(100, 30, app._clock() + 100)  # прогрев кэша
+            app.entries = Counting(app.entries)
+            Counting.passes, reads, real = 0, [], app.settings.get
+            app.settings.get = lambda *a, **k: (reads.append(1), real(*a, **k))[1]
+            app.draw(100, 30, app._clock() + 100)
+            return Counting.passes, len(reads)
+
+        self.assertEqual(frame_cost(30), frame_cost(120))
+
     def test_auto_low_engages_and_warns_once(self):
         app = make_app(self)
         app.entries.append(Entry("user", text="привет"))

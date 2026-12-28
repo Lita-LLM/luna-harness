@@ -84,7 +84,9 @@ class StdioTransport:
             proc = subprocess.Popen(
                 self.argv, cwd=self.cwd, env=self.env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
+                stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
+                # Как у bash: сервер не должен рисовать поверх интерфейса.
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
             raise HumanError("mcp_start", "Не удалось запустить MCP-сервер",
                              "Проверь программу, аргументы и рабочую папку.",

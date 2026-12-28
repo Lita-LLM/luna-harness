@@ -1,5 +1,6 @@
 """Ctrl+B: идущая команда bash уходит в фон, вывод — в лог, конец — пометкой."""
 
+import os
 import sys
 import tempfile
 import threading
@@ -53,6 +54,23 @@ class DetachTest(unittest.TestCase):
             res = _bash(ctx, {"command": "echo привет"})
             self.assertTrue(res.ok)
             self.assertIn("привет", res.text)
+
+
+@unittest.skipUnless(sys.platform == "win32", "консоли Windows")
+class OwnConsoleTest(unittest.TestCase):
+    def test_komanda_ne_delit_konsol(self):
+        # В общей консоли запросы PowerShell рисовались поверх интерфейса.
+        probe = ("import ctypes,sys\n"
+                 "pids=(ctypes.c_uint32*64)()\n"
+                 "n=ctypes.windll.kernel32.GetConsoleProcessList(pids,64)\n"
+                 "print('shared' if int(sys.argv[1]) in pids[:n] else 'own')\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "probe.py"
+            script.write_text(probe, encoding="utf-8")
+            res = _bash(ToolContext(cwd=Path(tmp)), {
+                "command": '"' + sys.executable + '" "' + str(script) + '" ' + str(os.getpid())})
+            self.assertTrue(res.ok, res.text)
+            self.assertIn("own", res.text)
 
 
 if __name__ == "__main__":

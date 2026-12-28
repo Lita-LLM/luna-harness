@@ -19,7 +19,7 @@ IS_WINDOWS = sys.platform == "win32"
 def shell_name() -> str:
     """Какая оболочка реально исполняет команды — модель должна это знать."""
     if IS_WINDOWS:
-        return "cmd.exe (Windows): dir, type, findstr, where; PowerShell — через powershell -NoProfile -Command \"...\""
+        return "cmd.exe (Windows): dir, type, findstr, where; PowerShell — через powershell -NoProfile -NonInteractive -Command \"...\" (отвечать на вопросы некому; Invoke-WebRequest — только с -UseBasicParsing)"
     return os.path.basename(os.environ.get("SHELL", "") or "/bin/sh")
 
 
@@ -52,8 +52,35 @@ def _group_kwargs() -> dict:
     # (POSIX — killpg по группе, Windows — taskkill /T по корню), а не
     # только оболочку, иначе дети переживут прерванную команду.
     if IS_WINDOWS:
-        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        # И своя невидимая консоль: в общей PowerShell рисует запросы прямо
+        # поверх интерфейса, а ssh и ему подобные ещё и читают клавиши Луны.
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     return {"start_new_session": True}
+
+
+def _keep_codepage(command: str) -> str:
+    """У новой консоли кодовая страница системная (cp866): если в своей человек
+    включил другую (обычно 65001), без этого PowerShell терял бы символы."""
+    if not IS_WINDOWS:
+        return command
+    try:
+        import ctypes
+
+        mine = ctypes.windll.kernel32.GetConsoleOutputCP()
+        system = ctypes.windll.kernel32.GetOEMCP()
+    except Exception:  # noqa: BLE001 — нет ctypes/kernel32: запускаем как есть
+        return command
+    if not mine or mine == system:
+        return command
+    return "chcp " + str(mine) + ">nul&" + command
+
+
+# Ввода у команды нет, и PowerShell 5.1 на свой же вопрос падает с невнятным
+# NullReferenceException — объяснить модели, что случилось на самом деле.
+_PS_ASKED = "System.NullReferenceException,Microsoft.PowerShell.Commands."
+_PS_HINT = ("\nПодсказка: PowerShell спрашивал подтверждения, а отвечать некому. "
+            "Для Invoke-WebRequest добавь -UseBasicParsing, для удаления папки — -Recurse.")
 
 
 def kill_tree(proc) -> None:
@@ -199,7 +226,7 @@ def _spawn(ctx, command: str, timeout: int, **popen_kw):
         return proc, None
     if spec is not None and not IS_WINDOWS and getattr(spec, "limits", False):
         kwargs["preexec_fn"] = _sandbox_preexec(spec, timeout)
-    proc = subprocess.Popen(command, shell=True, cwd=str(ctx.cwd),
+    proc = subprocess.Popen(_keep_codepage(command), shell=True, cwd=str(ctx.cwd),
                             stdin=subprocess.DEVNULL, **kwargs)
     return proc, None
 
@@ -394,6 +421,8 @@ def _bash(ctx, args) -> ToolResult:
     proc.wait()
     out = _decode(pipe.data())
     code = proc.returncode
+    if IS_WINDOWS and _PS_ASKED in out:
+        out += _PS_HINT
     head = "Код выхода: " + str(code) + "\n"
     return ToolResult(code == 0, head + out if out else head + "(вывода нет)")
 

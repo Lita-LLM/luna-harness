@@ -19,7 +19,7 @@ IS_WINDOWS = sys.platform == "win32"
 def shell_name() -> str:
     """Какая оболочка реально исполняет команды — модель должна это знать."""
     if IS_WINDOWS:
-        return "cmd.exe (Windows): dir, type, findstr, where; PowerShell — через powershell -NoProfile -NonInteractive -Command \"...\" (отвечать на вопросы некому; Invoke-WebRequest — только с -UseBasicParsing)"
+        return "cmd.exe (Windows): dir, type, findstr, where; PowerShell — через powershell -NoProfile -NonInteractive -Command \"...\" (отвечать на вопросы некому; Invoke-WebRequest — только с -UseBasicParsing). Переносы строк внутри кавычек работают, heredoc <<EOF нет — файл пиши тулом write"
     return os.path.basename(os.environ.get("SHELL", "") or "/bin/sh")
 
 
@@ -238,6 +238,15 @@ def _spawn(ctx, command: str, timeout: int, **popen_kw):
         return proc, None
     if spec is not None and not IS_WINDOWS and getattr(spec, "limits", False):
         kwargs["preexec_fn"] = _sandbox_preexec(spec, timeout)
+    if IS_WINDOWS:
+        from .multiline import Refused, prepare
+
+        try:
+            command, parts = prepare(command)
+        except Refused as exc:
+            return None, str(exc)
+        if parts:
+            kwargs["env"] = dict(kwargs.get("env") or os.environ, **parts)
     proc = _popen_shell(command, cwd=str(ctx.cwd), stdin=subprocess.DEVNULL, **kwargs)
     return proc, None
 

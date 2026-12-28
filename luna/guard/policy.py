@@ -64,6 +64,15 @@ def _args_text(args: dict) -> str:
         return str(args)
 
 
+def _scan_texts(tool_name: str, args: dict) -> list:
+    """Где искать опасное. В JSON перенос строки — это буквы «\\n», и «shutdown» со
+    второй строки не совпал бы с \\bshutdown: у исполняемого смотрим и сами строки."""
+    texts = [_args_text(args)]
+    if tool_name == "bash" or tool_name.startswith("mcp__"):
+        texts.extend(v for v in (args or {}).values() if isinstance(v, str))
+    return texts
+
+
 def _host_of(url: str) -> str:
     try:
         return (urllib.parse.urlparse(url).hostname or "").lower()
@@ -147,11 +156,11 @@ def is_local_host(host: str, *, resolve: bool = True) -> bool:
 
 def check_irreversible(tool_name: str, args: dict) -> str | None:
     """Причина из списка необратимого или None."""
-    text = _args_text(args)
+    texts = _scan_texts(tool_name, args)
     if tool_name == "read" and SECRET_PATHS.search(str(args.get("path", ""))):
         return "чтение файла с секретами"
     for pattern, reason in IRREVERSIBLE:
-        if pattern.search(text):
+        if any(pattern.search(text) for text in texts):
             return reason
     return None
 
@@ -347,7 +356,8 @@ class Guard:
                             "в любом режиме", "high")
         if tool_name in ("write", "edit") and self._is_luna_config(str(args.get("path", ""))):
             return Decision("ask", "rules", "Правка настроек Луны в обход тула luna", "high")
-        if tool_name == "bash" and LUNA_SET_PROTECTED.search(args_text):
+        if tool_name == "bash" and any(LUNA_SET_PROTECTED.search(text)
+                                       for text in _scan_texts(tool_name, args)):
             return Decision("ask", "rules", "Смена защиты, режима или провайдера Луны через оболочку — "
                             "это решает человек", "high")
         irreversible = check_irreversible(tool_name, args)

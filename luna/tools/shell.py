@@ -59,21 +59,33 @@ def _group_kwargs() -> dict:
     return {"start_new_session": True}
 
 
-def _keep_codepage(command: str) -> str:
-    """У новой консоли кодовая страница системная (cp866): если в своей человек
-    включил другую (обычно 65001), без этого PowerShell терял бы символы."""
+def _foreign_codepage() -> int:
+    """Кодовая страница своей консоли, если она не системная, иначе 0."""
     if not IS_WINDOWS:
-        return command
+        return 0
     try:
         import ctypes
 
         mine = ctypes.windll.kernel32.GetConsoleOutputCP()
         system = ctypes.windll.kernel32.GetOEMCP()
     except Exception:  # noqa: BLE001 — нет ctypes/kernel32: запускаем как есть
-        return command
-    if not mine or mine == system:
-        return command
-    return "chcp " + str(mine) + ">nul&" + command
+        return 0
+    return mine if mine and mine != system else 0
+
+
+def _popen_shell(command: str, **kwargs):
+    """Popen команды оболочки. У новой консоли кодовая страница системная (cp866):
+    если в своей человек включил другую (обычно 65001), переносим её."""
+    codepage = _foreign_codepage()
+    if not codepage:
+        return subprocess.Popen(command, shell=True, **kwargs)
+    # cmd замечает chcp только со следующего запуска, поэтому команду выполняет
+    # вложенный cmd; через !…! она доходит до него без повторного разбора.
+    cmd = '"' + os.environ.get("ComSpec", "cmd.exe") + '"'
+    env = dict(kwargs.pop("env", None) or os.environ, LUNA_COMMAND=command)
+    line = (cmd + ' /d /v:on /s /c "chcp ' + str(codepage) + ">nul&" + cmd
+            + ' /c "!LUNA_COMMAND!""')
+    return subprocess.Popen(line, env=env, **kwargs)
 
 
 # Ввода у команды нет, и PowerShell 5.1 на свой же вопрос падает с невнятным
@@ -226,8 +238,7 @@ def _spawn(ctx, command: str, timeout: int, **popen_kw):
         return proc, None
     if spec is not None and not IS_WINDOWS and getattr(spec, "limits", False):
         kwargs["preexec_fn"] = _sandbox_preexec(spec, timeout)
-    proc = subprocess.Popen(_keep_codepage(command), shell=True, cwd=str(ctx.cwd),
-                            stdin=subprocess.DEVNULL, **kwargs)
+    proc = _popen_shell(command, cwd=str(ctx.cwd), stdin=subprocess.DEVNULL, **kwargs)
     return proc, None
 
 

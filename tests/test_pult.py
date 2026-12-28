@@ -45,7 +45,8 @@ class PultTest(unittest.TestCase):
         self.assertIsNotNone(entry)
         self.assertEqual(app._pult.screen, "provider")
         _pick(app, "models")
-        self.assertTrue(_wait(lambda: app._pult._models.get(entry.name)))
+        # ждём сам пункт: список обновляется чуть позже, чем приходят модели
+        self.assertTrue(_wait(lambda: any(i.key == "m:qwen3" for i in app.picker.filtered())))
         _pick(app, "m:qwen3")
         _pick(app, "r:fast")
         self.assertEqual(app.settings.get("model.fast"), entry.name + ":qwen3")

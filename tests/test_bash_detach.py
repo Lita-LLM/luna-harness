@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from luna.tools.registry import ToolContext
 from luna.tools.shell import _bash, _decode
@@ -71,6 +72,14 @@ class OwnConsoleTest(unittest.TestCase):
                 "command": '"' + sys.executable + '" "' + str(script) + '" ' + str(os.getpid())})
             self.assertTrue(res.ok, res.text)
             self.assertIn("own", res.text)
+
+    def test_svoya_kodovaya_stranica_doezzhaet(self):
+        # cmd не замечает chcp в своей же строке — это поймал CI, а не cp866.
+        with mock.patch("luna.tools.shell._foreign_codepage", return_value=65001), \
+                tempfile.TemporaryDirectory() as tmp:
+            res = _bash(ToolContext(cwd=Path(tmp)), {"command": 'echo ✦é "a & b" && exit 3'})
+        self.assertIn('✦é "a & b"', res.text)
+        self.assertIn("Код выхода: 3", res.text)
 
 
 if __name__ == "__main__":

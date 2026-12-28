@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from ..core import images
+from .decode import decode_output
 from .registry import Tool, ToolResult
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
@@ -47,7 +48,7 @@ def _read(ctx, args) -> ToolResult:
         return _read_image(ctx, path, raw)
     if b"\x00" in raw[:4096]:
         return ToolResult(False, "Файл похож на бинарный, текстом не читаю: " + str(path))
-    text = raw.decode("utf-8", errors="replace")
+    text = decode_output(raw)  # не в UTF-8 — cp866/cp1251: так пишут логи фона
     lines = text.splitlines()
     offset = int(args.get("offset") or 1)
     limit = int(args.get("limit") or 2000)

@@ -11,6 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .decode import decode_output as _decode
 from .registry import Tool, ToolResult
 
 IS_WINDOWS = sys.platform == "win32"
@@ -21,30 +22,6 @@ def shell_name() -> str:
     if IS_WINDOWS:
         return "cmd.exe (Windows): dir, type, findstr, where; PowerShell — через powershell -NoProfile -NonInteractive -Command \"...\" (отвечать на вопросы некому; Invoke-WebRequest — только с -UseBasicParsing). Переносы строк внутри кавычек работают, heredoc <<EOF нет — файл пиши тулом write"
     return os.path.basename(os.environ.get("SHELL", "") or "/bin/sh")
-
-
-def _decode(raw: bytes) -> str:
-    # Вывод команд на Windows бывает в UTF-8, в OEM-кодировке консоли (cp866 у dir)
-    # или в ANSI (cp1251); text=True берёт только одну и падает на чужих байтах.
-    if not raw:
-        return ""
-    raw = raw.replace(b"\r\n", b"\n")
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    if IS_WINDOWS:
-        try:
-            import ctypes
-
-            for cp in (ctypes.windll.kernel32.GetOEMCP(), ctypes.windll.kernel32.GetACP()):
-                try:
-                    return raw.decode("cp" + str(cp))
-                except (UnicodeDecodeError, LookupError):
-                    continue
-        except Exception:  # noqa: BLE001 — нет ctypes/kernel32: ниже мягкий вариант
-            pass
-    return raw.decode("utf-8", errors="replace")
 
 
 def _group_kwargs() -> dict:

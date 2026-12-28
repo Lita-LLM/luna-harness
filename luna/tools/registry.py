@@ -325,6 +325,7 @@ def build_registry(cage=None, cwd=None, settings=None) -> dict[str, Tool]:
     на момент догрузки): проектные конфиги MCP ищутся в нём.
     """
     from ..agents.tools import assistant_tool, crew_tool
+    from ..mind.goal import goal_tool
     from ..starfall.tools import cells_tool, starfall_tool
     from .files import edit_tool, glob_tool, grep_tool, read_tool, write_tool
     from .luna_tool import luna_tool, skill_tool
@@ -335,7 +336,7 @@ def build_registry(cage=None, cwd=None, settings=None) -> dict[str, Tool]:
     tools = [bash_tool(), read_tool(), write_tool(), edit_tool(), glob_tool(),
              grep_tool(), web_fetch_tool(), web_search_tool(), todo_tool(), ask_user_tool(),
              manner_tool(), luna_tool(), skill_tool(), assistant_tool(), crew_tool(),
-             cells_tool(), starfall_tool()]
+             cells_tool(), starfall_tool(), goal_tool()]
     if cage is not None:
         tools = [tool for tool in tools if cage.builtin_allowed(tool.name)]
     return LazyRegistry({tool.name: tool for tool in tools},

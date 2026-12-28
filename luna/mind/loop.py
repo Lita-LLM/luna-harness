@@ -21,6 +21,7 @@ from ..core.secrets import redact, redact_obj
 from ..guard.policy import Guard, denied_text
 from ..router.window import WindowBook
 from ..tools.registry import WRITE_TOOLS, ToolContext, build_registry, truncate_output
+from .goal import Goal
 from .prompt import build_system_prompt
 from .thinking import ThinkingSummarizer
 
@@ -102,6 +103,9 @@ class Agent:
         # оценки, когда usage нет (прерванный стрим, загрузка, откат, сжатие).
         self._chars_per_token = 3.5
         self._windows = WindowBook(settings)
+        self.goal = Goal(self)
+        self.on_wake = None        # клиент: запустить ход, когда цель проснулась
+        self._turn_tools = 0       # вызовов тулов в ходе: пустой ход цели — пауза
         self._turn_marks: list = []
         self._redo_stack: list = []
         self._compact_pending: str | None = None
@@ -199,7 +203,22 @@ class Agent:
             return self.redo()
         if kind == "compact":
             return self.compact_now(str(command.get("hint", "") or ""))
+        if str(kind).startswith("goal."):
+            return self.goal.command(kind, str(command.get("text", "") or ""))
         return None
+
+    def drive(self) -> None:
+        """Отложенные сообщения и продолжения цели — пока есть что делать."""
+        while True:
+            items = self.take_deferred()
+            if items:
+                for item in items:
+                    self.run_turn(item["text"], item.get("attachments") or [])
+                continue
+            prompt = self.goal.next_prompt()
+            if not prompt:
+                return
+            self.run_turn(prompt, goal=True)
 
     def take_deferred(self) -> list[dict]:
         """Сообщения delivery=queue/interrupt: клиент запускает их
@@ -236,13 +255,15 @@ class Agent:
         self._detach.set()
 
     def _background_done(self, pid: int, command: str, code, log: str) -> None:
-        """Фон, отпущенный человеком, закончился: заметка в ленту и модели
-        в начало следующего хода — она сама не узнала бы."""
+        """Фоновая команда закончилась: заметка в ленту и модели в начало
+        следующего хода — она сама не узнала бы. Спящую цель будит."""
         short = command if len(command) <= 80 else command[:79] + "…"
         text = ("Фоновая команда (pid " + str(pid) + ") закончилась, код " + str(code) +
                 ": " + short + ". Вывод — " + log)
         self._bg_notes.append(text)
         self.publish({"type": "notice", "level": "info", "text": text})
+        if self.goal.wake() and not self._turn_active and callable(self.on_wake):
+            self.on_wake()
 
     def interrupt(self) -> None:
         self._interrupt.set()
@@ -399,6 +420,8 @@ class Agent:
                 continue  # в plan тулы записи модели даже не выдаются (ta)
             if not self._cage_allows(tool.name, tool):
                 continue
+            if tool.name == "goal" and self.goal.status not in ("active", "waiting"):
+                continue  # без цели тул отчёта только путает
             specs.append(tool.spec(getattr(self, "ctx", None)))
         return specs
 
@@ -515,6 +538,9 @@ class Agent:
 
     def publish_context(self) -> None:
         """Оценка заполнения контекста — экрану, без вызова модели."""
+        if self.goal.status:
+            self.publish({"type": "goal.state", "status": self.goal.status,
+                          "text": self.goal.text, "turns": self.goal.turns})
         self._context_pct = self._estimate_pct()
         price_in = price_out = 0.0
         if self.settings is not None:
@@ -535,7 +561,7 @@ class Agent:
                 "turn": self._turn,
                 "marks": [[t, i - offset] for t, i in self._turn_marks if i >= offset]}
 
-    def load_history(self, messages, *, turn=None, marks=None, carry=None) -> None:
+    def load_history(self, messages, *, turn=None, marks=None, carry=None, goal=None) -> None:
         """Принять историю прошлой сессии (продолжение, luna --continue).
 
         Сообщения — как их собрал core.sessions.build_history: без
@@ -553,6 +579,8 @@ class Agent:
         self._turn = int(turn) if turn is not None else len(self._turn_marks)
         self._queue = []
         self._carry = [dict(c) for c in (carry or [])]
+        if getattr(self, "goal", None) is not None:  # снимок памяти без клиента
+            self.goal.load(goal)
         self._last_sig = ""
         self._same_count = 0
         self._prompt_sig = None  # промпт вставится в новую историю заново
@@ -619,11 +647,12 @@ class Agent:
             self._turn_marks = [(t, i + 1) for t, i in self._turn_marks]
         self._prompt_sig = sig
 
-    def run_turn(self, text: str, attachments=None) -> str:
+    def run_turn(self, text: str, attachments=None, goal: bool = False) -> str:
         """Один ход до финала. Возвращает причину turn.done."""
         self._reload_settings()
         self._active = True
         self._interrupt.clear()
+        self._turn_tools = 0
         self._turn += 1
         turn = self._turn
         self._redo_stack.clear()  # новый ход хоронит отмену отката
@@ -651,6 +680,10 @@ class Agent:
             except Exception:  # noqa: BLE001 — пересборка не должна ронять ход: едем на старом промпте
                 pass
         self.publish({"type": "turn.start", "turn": turn})
+        if goal:
+            # Реплику хода цели человек не писал: в журнал она идёт так же,
+            # как подсказки харнесса, и продолженная сессия её увидит.
+            self.publish({"type": "harness.nudge", "kind": "goal", "text": text})
         user_msg = self._user_message(text, attachments)
         found = images.message_images(user_msg)
         if found:
@@ -693,6 +726,7 @@ class Agent:
             err = exc if isinstance(exc, HumanError) else unexpected(exc, "после хода")
             self.publish({"type": "error", "message": err.title,
                           "detail": err.detail or err.hint})
+        self.goal.after_turn(reason, goal, self._turn_tools)
         return reason
 
     def _stash_leftovers(self) -> None:
@@ -840,6 +874,7 @@ class Agent:
     def _run_calls(self, calls) -> str | None:
         """Выполнить вызовы шага; вернуть причину остановки хода или None."""
         for call in calls:
+            self._turn_tools += 1
             sig = call.name + ":" + json.dumps(call.arguments, ensure_ascii=False,
                                                sort_keys=True, default=str)
             if sig == self._last_sig:
@@ -1576,7 +1611,8 @@ class Agent:
             outcome = compact_history(self.router, self._history, self._turn_marks,
                                       keep_turns=keep, hint=hint,
                                       prompt_template=template,
-                                      todos=list(self.ctx.todos))
+                                      todos=list(self.ctx.todos),
+                                      goal=self.goal.text if self.goal.status != "done" else "")
         except Exception as exc:  # noqa: BLE001 — модель сводки упала: история цела
             self.publish({"type": "context.compact_end"})
             self.publish({"type": "notice", "level": "warn",

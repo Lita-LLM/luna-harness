@@ -147,6 +147,7 @@ def self_section(settings=None) -> str:
         "Твои команды: luna — чат; luna -p \"задача\" — один ход без интерфейса; luna setup или /pult в чате — пульт ИИ: провайдеры, скан сети, ключи, модели; "
         "luna models — что из моделей настроено; luna settings и luna set <ключ> <значение> — посмотреть и поменять настройки; "
         "luna manners — манеры речи; luna doctor — самопроверка; luna try … — полигон отдельных частей.",
+        "Человек может дать тебе цель командой /goal <что сделать> — тогда ты идёшь к ней ходами, пока не достигнешь.",
         "Манера речи — настройка agent.manner; переключается командой luna manners и твоим тулом manner.",
         "О себе узнавай тулом luna: about (что ты умеешь), settings, paths, doctor, models, mcp, manners, compat, logs. "
         "Им же меняешь удобства по просьбе человека (set, mcp_add/mcp_remove, manners use) — каждое изменение "

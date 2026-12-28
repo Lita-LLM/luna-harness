@@ -299,6 +299,24 @@ def _to_background(ctx, proc, pipe: _Pump, command: str) -> ToolResult:
                       (tail or "(пока пусто)"))
 
 
+def _watch_background(ctx, proc, command: str, log: Path) -> None:
+    """Сказать агенту, когда фоновая команда закончится (на этом спит цель)."""
+    import threading
+
+    notify = getattr(ctx, "on_background_done", None)
+    if not callable(notify):
+        return
+
+    def watch() -> None:
+        code = proc.wait()
+        try:
+            notify(proc.pid, command, code, str(log))
+        except Exception:  # noqa: BLE001 — заметка не роняет поток
+            pass
+
+    threading.Thread(target=watch, daemon=True, name="luna-bash-bg").start()
+
+
 def _bash(ctx, args) -> ToolResult:
     command = args.get("command", "")
     if not command.strip():
@@ -336,6 +354,7 @@ def _bash(ctx, args) -> ToolResult:
         if proc is None:
             return ToolResult(False, error or "Не удалось запустить команду.")
         ctx.background[proc.pid] = proc
+        _watch_background(ctx, proc, command, log)
         return ToolResult(True, "Фоновая команда запущена, pid " + str(proc.pid) +
                           ". Вывод пишется в " + str(log) + " (читай тулом read).")
     # Обрезку большого вывода делает цикл агента один раз (с сохранением в файл):

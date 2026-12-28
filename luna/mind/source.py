@@ -26,6 +26,8 @@ class AgentSource:
         self._pending_history: list | None = None
         self._pending_state: dict = {}
         self._journal = None
+        self._driving = False     # воркер ещё заберёт пробуждение цели
+        self._woken = False
 
     # --- интерфейс источника ------------------------------------------------
 
@@ -36,6 +38,7 @@ class AgentSource:
             self._agent.load_history(self._pending_history, **self._pending_state)
             self._pending_history = None
         self._agent.listen(self._events.put)
+        self._agent.on_wake = self._wake
         self._publish_context()
         model = getattr(self._agent, "_model_label", lambda: "")()
         if not model:
@@ -76,6 +79,13 @@ class AgentSource:
             return
         if kind == "mode.set":
             self._agent.handle_command(cmd)
+            return
+        if str(kind).startswith("goal."):
+            # Посреди хода — только отметить: воркер сам продолжит после.
+            if self._busy():
+                self._agent.handle_command(cmd)
+            else:
+                self._run_in_worker(cmd)
             return
         if kind in ("undo", "rewind", "redo", "compact"):
             # Откат посреди хода агент отклонит сам (notice), сжатие отложит
@@ -125,6 +135,7 @@ class AgentSource:
         except Exception:  # noqa: BLE001 — команда не мешает продолжению сессии
             pass
         self._agent.listen(self._events.put)
+        self._agent.on_wake = self._wake
         self._publish_context()
 
     def _publish_context(self) -> None:
@@ -173,20 +184,23 @@ class AgentSource:
         def work() -> None:
             try:
                 self._agent.handle_command(cmd)
-                # delivery=queue/interrupt (ЗАДАЧА-18): отложенные сообщения
-                # уходят отдельными ходами следом, в этом же потоке.
-                take = getattr(self._agent, "take_deferred", None)
-                while take is not None:
-                    deferred = take()
-                    if not deferred:
-                        break
-                    for item in deferred:
-                        self._agent.run_turn(item["text"],
-                                             item.get("attachments") or [])
+                # Следом, в этом же потоке: отложенные сообщения
+                # (delivery=queue/interrupt) и продолжения цели.
+                drive = getattr(self._agent, "drive", None)
+                while True:
+                    if callable(drive):
+                        drive()
+                    with self._lock:
+                        if not self._woken:
+                            self._driving = False
+                            break
+                        self._woken = False
             except Exception as exc:  # noqa: BLE001 — падение хода не роняет экран
                 self._events.put({"type": "error", "ts": time.time(),
                                   "message": "Ход упал: " + str(exc), "detail": repr(exc)})
                 self._events.put({"type": "turn.done", "ts": time.time(), "reason": "error"})
+                with self._lock:
+                    self._driving = False
                 # Ход вылетел, не дойдя до своего конца: агент остался бы
                 # «занят» навсегда, и все следующие сообщения копились бы в
                 # его очереди — снаружи это выглядит как зависание.
@@ -195,8 +209,18 @@ class AgentSource:
 
         if self._busy():
             self._worker.join(timeout=0.1)
+        with self._lock:
+            self._driving = True
         self._worker = threading.Thread(target=work, name="luna-agent-turn", daemon=True)
         self._worker.start()
+
+    def _wake(self) -> None:
+        """Цель проснулась (фоновая команда кончилась): дать ей ход."""
+        with self._lock:
+            if self._driving:
+                self._woken = True
+                return
+        self._run_in_worker({"type": "goal.wake"})
 
     def _wait_answer(self, wait_id: str) -> dict | None:
         ev = threading.Event()

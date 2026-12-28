@@ -179,7 +179,7 @@ def render_transcript(segments: list) -> str:
 
 def compact_history(router, history: list, marks: list, *, keep_turns: int = 2,
                     hint: str = "", prompt_template: str = "",
-                    todos: list | None = None) -> dict | None:
+                    todos: list | None = None, goal: str = "") -> dict | None:
     """Сжать историю: старые ходы → сводка. None — сжимать нечего.
 
     Возвращает {"history", "marks", "summary", "summarized", "kept"}:
@@ -215,6 +215,8 @@ def compact_history(router, history: list, marks: list, *, keep_turns: int = 2,
                 lines.append(mark + " " + str(item.get("text", "")))
         if lines:
             block += "\n\nТекущий план (как есть):\n" + "\n".join(lines)
+    if goal:
+        block += "\n\nЦель человека (/goal, дословно):\n" + goal
     new_history = list(head)
     new_history.append({"role": "user", "content": block})
     new_history.append({"role": "assistant", "content": SUMMARY_ACK})

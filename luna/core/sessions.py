@@ -375,6 +375,7 @@ def build_state(records: list) -> dict:
     pending: dict | None = None   # сообщение ассистента текущего шага модели
     pending_in_history = False
     open_calls: dict = {}         # id вызова → имя тула, ждём результат
+    goal: dict = {}               # последнее состояние цели (/goal)
 
     def seal_pending() -> None:
         """Шаг модели закончен: сообщение — в историю, дальше новый шаг."""
@@ -453,7 +454,12 @@ def build_state(records: list) -> dict:
         if kind != "event":
             continue
         etype = data.get("type")
-        if etype == "agent.text":
+        if etype == "goal.state":
+            goal = {key: data.get(key) for key in ("status", "text", "turns")}
+        elif etype == "harness.nudge" and data.get("kind") == "goal":
+            carry = []  # перенос уже внутри текста хода цели
+            start_turn(str(data.get("text") or ""))
+        elif etype == "agent.text":
             if pending is not None and pending.get("tool_calls") \
                     and not open_calls:
                 seal_pending()  # прошлый шаг закрыт — это текст нового
@@ -532,5 +538,5 @@ def build_state(records: list) -> dict:
         history.append({"role": "assistant", "content": "".join(text_parts)})
     close_dangling()
     carry.extend(injects)
-    return {"history": history, "turn": turn, "marks": marks,
+    return {"history": history, "turn": turn, "marks": marks, "goal": goal,
             "carry": [{"text": c} for c in carry if c]}

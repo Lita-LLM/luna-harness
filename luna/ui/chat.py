@@ -111,6 +111,7 @@ COMMANDS = [
     ("rewind", "откат к ходу: /rewind [N] [files|talk|both]; без аргументов — выбиралка ходов"),
     ("redo", "вернуть откат"),
     ("compact", "сжать контекст: /compact [что сохранить]"),
+    ("goal", "цель: /goal <что сделать> — Луна идёт ходами, пока не достигнет; /goal pause|resume|clear"),
     ("clear", "очистить ленту"),
     ("panels", "выбиралка панелей-тайлов (пробел — открыть/закрыть, не закрывая список); /panels reset — забыть запомненную раскладку"),
     ("send", "режим отправки во время хода — выбиралка: inject/queue/interrupt (на лету — Alt+S)"),
@@ -142,6 +143,7 @@ _NEEDS_ARG = {"rename", "panel", "layout", "add-dir", "btw", "copy",
 COMMAND_RU = {
     "помощь": "help", "справка": "help",
     "режим": "mode",
+    "цель": "goal",
     "модель": "model", "модели": "model",
     "пульт": "pult", "провайдеры": "pult",
     "обновить": "update", "обновление": "update", "перезагрузка": "reload",
@@ -628,6 +630,7 @@ class ChatApp:
         self.model = "—"
         self.cost = 0.0
         self.context_pct = 0
+        self.goal_status = ""
         self.busy = False
         self.done = False
         self.queue: list = []
@@ -1017,7 +1020,7 @@ class ChatApp:
             state = build_state(records)
             try:
                 loader(state["history"], turn=state["turn"], marks=state["marks"],
-                       carry=state.get("carry") or [])
+                       carry=state.get("carry") or [], goal=state.get("goal"))
             except TypeError:  # подмена со старой сигнатурой — только история
                 loader(state["history"])
 
@@ -1057,6 +1060,7 @@ class ChatApp:
         self.queue.clear()
         self.todos = []
         self.context_pct = 0
+        self.goal_status = ""
         self.cost = 0.0
         self.restore(records)
         self.attach_history(records)
@@ -1105,6 +1109,7 @@ class ChatApp:
         self.queue.clear()
         self.todos = []
         self.context_pct = 0
+        self.goal_status = ""
         self.cost = 0.0
         self.busy = False
         loader = getattr(self.source, "load_history", None)
@@ -1655,7 +1660,7 @@ class ChatApp:
     # снимку и пересылает ей клавиши (логику выбиралок не дублируем).
     _HOST_SLASH = ("/model", "/models", "/profile", "/effort", "/sessions", "/resume",
                    "/continue", "/new", "/rename", "/delete", "/mcp", "/agents", "/cells",
-                   "/add-dir", "/status", "/doctor", "/checkup", "/export", "/bug")
+                   "/add-dir", "/status", "/doctor", "/checkup", "/export", "/bug", "/goal")
     # Только за самим хостом: ключи и пароли, жизнь процесса, внешний редактор на его
     # терминале, панели его экрана.
     _HOST_ONLY = ("/pult", "/pair", "/remote", "/newmoon", "/keep", "/update", "/reload",
@@ -2789,6 +2794,10 @@ class ChatApp:
                 self.model = str(ev.get("model") or self.model)
                 self.cost = float(ev.get("cost") or 0.0)
                 self.context_pct = int(round(float(ev.get("context_pct") or 0)))
+        elif kind == "goal.state":
+            self.goal_status = str(ev.get("status") or "")
+            if self.goal_status == "paused" and not self._restoring:
+                self._notify("Цель Луны на паузе")
         elif kind == "mode.changed":
             self.mode = str(ev.get("mode") or self.mode)
         elif kind == "context.compacting":
@@ -2835,7 +2844,8 @@ class ChatApp:
                                                  str(data.get("model") or "")))
         elif kind == "turn.done":
             self.busy = False
-            self._notify("Ход Луны завершён")
+            if self.goal_status not in ("active", "waiting"):
+                self._notify("Ход Луны завершён")
             self._update_title()
             now_clock = self._clock()
             for entry in self.entries:
@@ -3102,6 +3112,8 @@ class ChatApp:
                 self._add(Entry("notice", text="Нет режима " + parts[1]))
             else:
                 self.cycle_mode(1)
+        elif cmd == "/goal":
+            self._goal_command(rest)
         elif cmd in ("/model", "/models"):
             self._model_command(parts[1:])
         elif cmd == "/cost":
@@ -3207,6 +3219,14 @@ class ChatApp:
         value = not bool(self.settings.get(key))
         self.settings.set(key, value)
         self._add(Entry("notice", text=title + ": " + ("вкл" if value else "выкл")))
+
+    def _goal_command(self, rest: str) -> None:
+        """/goal <цель> | pause | resume | clear; без аргумента — что сейчас."""
+        words = {"": "goal.show", "pause": "goal.pause", "пауза": "goal.pause",
+                 "resume": "goal.resume", "дальше": "goal.resume", "продолжить": "goal.resume",
+                 "clear": "goal.clear", "стоп": "goal.clear", "убрать": "goal.clear"}
+        kind = words.get(rest.lower())
+        self.send_command({"type": kind} if kind else {"type": "goal.set", "text": rest})
 
     def _model_command(self, args: list) -> None:
         """/model: выбиралка ролей; /model <ссылка> — главной; /model <роль> <ссылка>."""
@@ -6010,6 +6030,10 @@ class ChatApp:
             (" · тема ", None, "theme"),
             (str(self.settings.get("ui.theme") or "luna"), ("status", "theme"), "theme"),
         ]
+        if self.goal_status in ("active", "waiting", "paused"):
+            mark = {"active": "◎ цель", "waiting": "◎ цель спит",
+                    "paused": "◎ цель на паузе"}[self.goal_status]
+            segments.insert(0, (" " + mark + " ·", None, "core"))
         if _nm.active():
             segments.insert(0, (" 🌑 новолуние ·", ("status", "newmoon"), "core"))
         if self.updater.available:
